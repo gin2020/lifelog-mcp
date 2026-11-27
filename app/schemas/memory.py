@@ -85,3 +85,9 @@ class MemoryTimelineRequest(BaseModel):
         ):
             raise ValueError("occurred_from must be before or equal to occurred_to")
         return self
+
+
+class SemanticMemorySearchRequest(MemorySearchRequest):
+    """Validated filters for cosine-similarity semantic search."""
+
+    min_similarity: float | None = Field(default=None, ge=-1, le=1)

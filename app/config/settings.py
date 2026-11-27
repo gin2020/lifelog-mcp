@@ -15,6 +15,12 @@ class Settings(BaseSettings):
 
     database_url: AnyUrl
     default_user_telegram_id: int
+    openai_api_key: SecretStr | None = None
+    openai_embedding_model: str = "text-embedding-3-small"
+    openai_embedding_dimensions: int = 1536
+    openai_embedding_timeout_seconds: float = 20.0
+    openai_embedding_max_retries: int = 2
+    openai_embedding_batch_size: int = 100
     auth_enabled: bool = False
     oauth_issuer_url: AnyHttpUrl | None = None
     mcp_resource_url: AnyHttpUrl | None = None
@@ -86,6 +92,25 @@ class Settings(BaseSettings):
         """Allow PostgreSQL in production and SQLite for isolated test runs."""
         if self.database_url.scheme not in {"postgresql", "postgresql+psycopg", "sqlite", "sqlite+pysqlite"}:
             raise ValueError("DATABASE_URL must use PostgreSQL or SQLite")
+        return self
+
+    @model_validator(mode="after")
+    def validate_embedding_settings(self) -> "Settings":
+        """Validate non-secret OpenAI embedding configuration.
+
+        The API key remains optional at application startup so all existing
+        memory operations still work when semantic search is not configured.
+        """
+        if not self.openai_embedding_model.strip():
+            raise ValueError("OPENAI_EMBEDDING_MODEL must not be empty")
+        if self.openai_embedding_dimensions <= 0:
+            raise ValueError("OPENAI_EMBEDDING_DIMENSIONS must be positive")
+        if self.openai_embedding_timeout_seconds <= 0:
+            raise ValueError("OPENAI_EMBEDDING_TIMEOUT_SECONDS must be positive")
+        if self.openai_embedding_max_retries < 0:
+            raise ValueError("OPENAI_EMBEDDING_MAX_RETRIES must not be negative")
+        if self.openai_embedding_batch_size <= 0:
+            raise ValueError("OPENAI_EMBEDDING_BATCH_SIZE must be positive")
         return self
 
     @model_validator(mode="after")

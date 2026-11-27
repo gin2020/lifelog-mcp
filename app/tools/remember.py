@@ -39,8 +39,8 @@ Financial operations must be stored using create_finance_event.
 The text and memory_type must already be determined before calling this tool.
 """
     logger.info(
-        "MCP tool called: tool=remember text=%r memory_type=%r",
-        text,
+        "MCP tool called: tool=remember text_length=%s memory_type=%r",
+        len(text),
         memory_type,
     )
     try:

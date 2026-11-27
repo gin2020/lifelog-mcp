@@ -6,11 +6,18 @@ import logging
 import re
 from uuid import uuid4
 
-from sqlalchemy import func, literal_column, select
+from sqlalchemy import cast, delete, func, literal, literal_column, select
 from sqlalchemy.orm import Session
 
 from app.db.models.memory import Memory
-from app.schemas.memory import MemorySearchRequest, MemoryTimelineRequest, MemoryUpdate
+from app.db.models.memory_embedding import MemoryEmbedding
+from app.schemas.memory import (
+    MemorySearchRequest,
+    MemoryTimelineRequest,
+    MemoryUpdate,
+    SemanticMemorySearchRequest,
+)
+from app.services.embedding_service import EmbeddingService
 from app.services.notification_outbox_service import NotificationOutboxService
 
 
@@ -29,12 +36,25 @@ class MemorySearchResult:
     relevance: float | None = None
 
 
+@dataclass(frozen=True)
+class SemanticMemorySearchResult:
+    """A memory and its cosine-similarity score."""
+
+    memory: Memory
+    similarity: float
+
+
 class MemoryService:
     """Provide ORM-backed operations for :class:`Memory` records."""
 
-    def __init__(self, session: Session) -> None:
+    def __init__(
+        self,
+        session: Session,
+        embedding_service: EmbeddingService | None = None,
+    ) -> None:
         """Initialize the service with an active SQLAlchemy session."""
         self._session = session
+        self._embedding_service = embedding_service
 
     def create_memory(
         self,
@@ -45,9 +65,9 @@ class MemoryService:
     ) -> Memory:
         """Create and persist a new memory."""
         logger.info(
-            "MemoryService.create_memory started: user_id=%s text=%r memory_type=%r",
+            "MemoryService.create_memory started: user_id=%s text_length=%s memory_type=%r",
             user_id,
-            text,
+            len(text),
             memory_type,
         )
         try:
@@ -81,6 +101,7 @@ class MemoryService:
                 "MemoryService.create_memory session.refresh completed: memory_id=%s",
                 memory.id,
             )
+            self._try_refresh_embedding(memory)
             return memory
         except Exception:
             logger.exception("MemoryService.create_memory failed")
@@ -151,6 +172,26 @@ class MemoryService:
         )
         return list(self._session.scalars(statement))
 
+    def semantic_search_memories(
+        self,
+        user_id: int,
+        request: SemanticMemorySearchRequest,
+        query_embedding: list[float],
+        *,
+        model: str,
+        dimensions: int,
+    ) -> list[SemanticMemorySearchResult]:
+        """Find owned memories nearest to a pre-generated query embedding."""
+        if len(query_embedding) != dimensions:
+            raise ValueError("query embedding dimensions do not match configuration")
+        if self._session.bind is not None and self._session.bind.dialect.name == "postgresql":
+            return self._postgresql_semantic_search(
+                user_id, request, query_embedding, model=model, dimensions=dimensions
+            )
+        return self._portable_semantic_search(
+            user_id, request, query_embedding, model=model, dimensions=dimensions
+        )
+
     def delete_memory(
         self,
         user_id: int,
@@ -162,6 +203,12 @@ class MemoryService:
             return False
 
         try:
+            self._session.execute(
+                delete(MemoryEmbedding).where(
+                    MemoryEmbedding.memory_id == memory.id,
+                    MemoryEmbedding.user_id == user_id,
+                )
+            )
             self._session.delete(memory)
             NotificationOutboxService(self._session).enqueue_deleted(
                 user_id=user_id,
@@ -186,6 +233,7 @@ class MemoryService:
         if memory is None:
             return None
 
+        text_changed = "text" in changes.model_fields_set
         if changes.text is not None:
             memory.text = changes.text
         if changes.memory_type is not None:
@@ -203,6 +251,8 @@ class MemoryService:
             )
             self._session.commit()
             self._session.refresh(memory)
+            if text_changed:
+                self._try_refresh_embedding(memory)
             return memory
         except Exception:
             self._session.rollback()
@@ -238,6 +288,48 @@ class MemoryService:
             for memory, rank in self._session.execute(statement)
         ]
 
+    def _postgresql_semantic_search(
+        self,
+        user_id: int,
+        request: SemanticMemorySearchRequest,
+        query_embedding: list[float],
+        *,
+        model: str,
+        dimensions: int,
+    ) -> list[SemanticMemorySearchResult]:
+        """Use pgvector cosine distance for exact semantic ranking."""
+        from pgvector.sqlalchemy import Vector
+
+        vector = cast(MemoryEmbedding.embedding, Vector())
+        distance = vector.cosine_distance(query_embedding)
+        similarity = (literal(1.0) - distance).label("similarity")
+        statement = select(Memory, similarity).join(
+            MemoryEmbedding, MemoryEmbedding.memory_id == Memory.id
+        ).where(
+            Memory.user_id == user_id,
+            MemoryEmbedding.user_id == user_id,
+            MemoryEmbedding.model == model,
+            MemoryEmbedding.dimensions == dimensions,
+        )
+        statement = self._apply_filters(
+            statement,
+            memory_type=request.memory_type,
+            occurred_from=request.occurred_from,
+            occurred_to=request.occurred_to,
+        )
+        if request.min_similarity is not None:
+            statement = statement.where((literal(1.0) - distance) >= request.min_similarity)
+        statement = statement.order_by(
+            similarity.desc(),
+            Memory.occurred_at.desc().nullslast(),
+            Memory.created_at.desc().nullslast(),
+            Memory.id.desc(),
+        ).limit(request.limit)
+        return [
+            SemanticMemorySearchResult(memory=memory, similarity=float(score))
+            for memory, score in self._session.execute(statement)
+        ]
+
     def _portable_search(
         self,
         user_id: int,
@@ -268,6 +360,127 @@ class MemoryService:
         )
         return results[: request.limit]
 
+    def _portable_semantic_search(
+        self,
+        user_id: int,
+        request: SemanticMemorySearchRequest,
+        query_embedding: list[float],
+        *,
+        model: str,
+        dimensions: int,
+    ) -> list[SemanticMemorySearchResult]:
+        """SQLite-only exact cosine fallback for isolated unit tests."""
+        statement = select(Memory, MemoryEmbedding.embedding).join(
+            MemoryEmbedding, MemoryEmbedding.memory_id == Memory.id
+        ).where(
+            Memory.user_id == user_id,
+            MemoryEmbedding.user_id == user_id,
+            MemoryEmbedding.model == model,
+            MemoryEmbedding.dimensions == dimensions,
+        )
+        statement = self._apply_filters(
+            statement,
+            memory_type=request.memory_type,
+            occurred_from=request.occurred_from,
+            occurred_to=request.occurred_to,
+        )
+        results: list[SemanticMemorySearchResult] = []
+        for memory, vector in self._session.execute(statement):
+            similarity = self._cosine_similarity(query_embedding, vector)
+            if request.min_similarity is None or similarity >= request.min_similarity:
+                results.append(SemanticMemorySearchResult(memory=memory, similarity=similarity))
+        results.sort(
+            key=lambda result: (
+                -result.similarity,
+                -self._timestamp(result.memory.occurred_at),
+                -self._timestamp(result.memory.created_at),
+                -result.memory.id,
+            )
+        )
+        return results[: request.limit]
+
+    def embedding_is_current(self, memory: Memory, *, model: str, content_hash: str) -> bool:
+        """Check whether a memory already has the current model/text vector."""
+        embedding = self._session.scalar(
+            select(MemoryEmbedding).where(
+                MemoryEmbedding.memory_id == memory.id,
+                MemoryEmbedding.model == model,
+            )
+        )
+        return (
+            embedding is not None
+            and embedding.user_id == memory.user_id
+            and embedding.dimensions == self._get_embedding_service().dimensions
+            and embedding.content_hash == content_hash
+        )
+
+    def upsert_embedding(
+        self,
+        memory: Memory,
+        vector: list[float],
+        *,
+        model: str,
+        dimensions: int,
+        content_hash: str,
+        commit: bool = True,
+    ) -> MemoryEmbedding:
+        """Create or replace one model-specific embedding without touching text."""
+        if len(vector) != dimensions:
+            raise ValueError("embedding dimensions do not match configured dimensions")
+        embedding = self._session.scalar(
+            select(MemoryEmbedding).where(
+                MemoryEmbedding.memory_id == memory.id,
+                MemoryEmbedding.model == model,
+            )
+        )
+        if embedding is None:
+            embedding = MemoryEmbedding(
+                memory_id=memory.id,
+                user_id=memory.user_id,
+                model=model,
+                dimensions=dimensions,
+                embedding=vector,
+                content_hash=content_hash,
+            )
+            self._session.add(embedding)
+        else:
+            embedding.user_id = memory.user_id
+            embedding.dimensions = dimensions
+            embedding.embedding = vector
+            embedding.content_hash = content_hash
+        if commit:
+            self._session.commit()
+            self._session.refresh(embedding)
+        return embedding
+
+    def _try_refresh_embedding(self, memory: Memory) -> None:
+        """Best-effort post-commit indexing: memory durability always wins."""
+        try:
+            service = self._get_embedding_service()
+            content_hash = service.content_hash(memory.text)
+            if self.embedding_is_current(memory, model=service.model, content_hash=content_hash):
+                return
+            vector = service.embed_text(memory.text)
+            self.upsert_embedding(
+                memory,
+                vector,
+                model=service.model,
+                dimensions=service.dimensions,
+                content_hash=content_hash,
+            )
+        except Exception as error:
+            self._session.rollback()
+            logger.warning(
+                "Memory embedding refresh failed: memory_id=%s error_type=%s",
+                memory.id,
+                type(error).__name__,
+            )
+
+    def _get_embedding_service(self) -> EmbeddingService:
+        if self._embedding_service is None:
+            self._embedding_service = EmbeddingService()
+        return self._embedding_service
+
     @staticmethod
     def _apply_filters(statement, *, memory_type, occurred_from, occurred_to):
         """Add only bound, deterministic filters shared by reads."""
@@ -283,3 +496,14 @@ class MemoryService:
     def _timestamp(value: datetime | None) -> float:
         """Produce a comparable sort value for SQLite and PostgreSQL datetimes."""
         return value.timestamp() if value is not None else 0.0
+
+    @staticmethod
+    def _cosine_similarity(left: list[float], right: list[float]) -> float:
+        """Calculate cosine similarity for the SQLite test-only fallback."""
+        if len(left) != len(right):
+            raise ValueError("embedding vectors must have matching dimensions")
+        left_norm = sum(value * value for value in left) ** 0.5
+        right_norm = sum(value * value for value in right) ** 0.5
+        if left_norm == 0 or right_norm == 0:
+            raise ValueError("embedding vectors must not be zero vectors")
+        return sum(a * b for a, b in zip(left, right, strict=True)) / (left_norm * right_norm)

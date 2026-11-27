@@ -15,8 +15,14 @@ from app.schemas.memory import (
     MemorySearchRequest,
     MemoryTimelineRequest,
     MemoryUpdate,
+    SemanticMemorySearchRequest,
 )
-from app.services.memory_service import MemorySearchResult, MemoryService
+from app.services.embedding_service import EmbeddingService
+from app.services.memory_service import (
+    MemorySearchResult,
+    MemoryService,
+    SemanticMemorySearchResult,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -34,8 +40,8 @@ def create_memory(
     server save time and is never inferred as an event date.
     """
     logger.info(
-        "MCP tool called: tool=create_memory text=%r memory_type=%r",
-        text,
+        "MCP tool called: tool=create_memory text_length=%s memory_type=%r",
+        len(text),
         memory_type,
     )
     try:
@@ -169,10 +175,59 @@ def memory_timeline(
     }
 
 
+@mcp.tool()
+def semantic_search_memories(
+    query: Annotated[str, Field(min_length=1, max_length=MAX_MEMORY_SEARCH_QUERY_LENGTH)],
+    memory_type: str | None = None,
+    occurred_from: datetime | None = None,
+    occurred_to: datetime | None = None,
+    limit: Annotated[int, Field(ge=1, le=MAX_MEMORY_RESULTS)] = 20,
+    min_similarity: Annotated[float | None, Field(ge=-1, le=1)] = None,
+) -> dict[str, object]:
+    """Find owned memories by OpenAI embedding cosine similarity.
+
+    This is intentionally separate from ``search_memories`` PostgreSQL FTS.
+    Dates filter the event time (``occurred_at``), never record save time.
+    """
+    request = SemanticMemorySearchRequest(
+        query=query,
+        memory_type=memory_type,
+        occurred_from=occurred_from,
+        occurred_to=occurred_to,
+        limit=limit,
+        min_similarity=min_similarity,
+    )
+    embedding_service = EmbeddingService()
+    query_embedding = embedding_service.embed_text(request.query)
+    with SessionLocal() as session:
+        results = MemoryService(session, embedding_service).semantic_search_memories(
+            get_request_user_id(session),
+            request,
+            query_embedding,
+            model=embedding_service.model,
+            dimensions=embedding_service.dimensions,
+        )
+    return {
+        "query": request.query,
+        "count": len(results),
+        "memories": [_serialize_semantic_search_result(result) for result in results],
+    }
+
+
 def _serialize_search_result(result: MemorySearchResult) -> dict[str, object]:
     """Serialize a search row without exposing ORM or datetime values."""
     payload = _serialize_memory(result.memory)
     payload["relevance"] = result.relevance
+    return payload
+
+
+def _serialize_semantic_search_result(
+    result: SemanticMemorySearchResult,
+) -> dict[str, object]:
+    """Serialize an owned semantic result with its cosine-similarity score."""
+    payload = _serialize_memory(result.memory)
+    payload["memory_id"] = payload["id"]
+    payload["similarity"] = result.similarity
     return payload
 
 

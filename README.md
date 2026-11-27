@@ -137,6 +137,56 @@ LifeLog хранит записи памяти в таблице \`memories\`.
 одна граница периода обязательна. Записи без известной даты события в таймлайн
 не включаются.
 
+**\`semantic_search_memories\`**
+
+Отдельный от FTS поиск по cosine similarity OpenAI embeddings. Поддерживает те
+же фильтры `memory_type`, `occurred_from`/`occurred_to`, лимит от 1 до 50 и
+дополнительный порог `min_similarity` от -1 до 1. Результат содержит
+`memory_id`, текст, даты и similarity score. Поиск всегда ограничен владельцем
+запроса. `search_memories` продолжает быть независимым PostgreSQL FTS-поиском.
+
+### Semantic embeddings setup
+
+Semantic search requires PostgreSQL with the [pgvector](https://github.com/pgvector/pgvector)
+extension available and an OpenAI API key in the untracked `.env` file:
+
+```dotenv
+OPENAI_API_KEY=...
+OPENAI_EMBEDDING_MODEL=text-embedding-3-small
+OPENAI_EMBEDDING_DIMENSIONS=1536
+```
+
+The configured model and dimensions are stored with every vector. This permits
+a later switch to `text-embedding-3-large` without overwriting historical model
+vectors. The migration enables an available `vector` extension and stops before
+changing the schema if the PostgreSQL server does not provide pgvector. It never
+deletes memories.
+
+After applying the Alembic migration, backfill existing memories explicitly;
+it never runs during MCP startup:
+
+```bash
+.venv/bin/python -m scripts.backfill_memory_embeddings --batch-size 100
+```
+
+The command is idempotent: it skips vectors whose model, dimensions, and
+SHA-256 content hash already match. It prints aggregate progress only. Re-run it
+after a temporary OpenAI failure, after adding the API key, or after changing a
+model/dimension setting. New and text-updated memories attempt a bounded,
+best-effort embedding refresh after the memory transaction has committed; a
+failed OpenAI request never loses the memory and is recoverable by backfill.
+
+OpenAI bills embedding requests by input tokens. Consult the current OpenAI
+pricing page before a large backfill; no API call is made by the test suite.
+The current implementation performs exact pgvector cosine search and does not
+create an HNSW or IVFFlat index. Add one only after measuring a larger corpus.
+
+Run semantic-memory tests with:
+
+```bash
+.venv/bin/python -m pytest -q tests/test_embedding_service.py tests/test_memory_embeddings.py
+```
+
 ---
 
 ## 2. Финансовый учёт
