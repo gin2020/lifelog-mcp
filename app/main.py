@@ -10,6 +10,7 @@ from app.tools import finance
 from app.tools import query_finance
 from app.tools import telegram_user  # noqa: F401 - Telegram User API tools
 from app.tools import max_user  # noqa: F401 - MAX personal User API tools
+from app.tools import mcp_catalog  # noqa: F401 - read-only resource/prompt catalog tools
 from app.resources import applied_science  # noqa: F401 - static scientific resources
 from app.prompts import scientific_reflection  # noqa: F401 - scientific analysis workflow
 

@@ -4,16 +4,16 @@
 
 Stage 3 makes the existing Applied Science Markdown library and the [Scientific Reflection Contract](scientific_reflection_contract.md) available through the existing LifeLog MCP server. ChatGPT remains the analytical subject: it chooses the task, relevant sources, data retrieval, method and response. LifeLog MCP stores and returns bounded, authorized data; it does not infer psychological meaning or run an analysis engine.
 
-This integration adds static MCP resources and one MCP prompt only. It does not add a database table, service, agent, model provider, embedding workflow, background process or automatic scan of a user's history.
+This integration adds static MCP resources, one MCP prompt, and read-only catalog tools for MCP clients that expose tools but do not expose resources or prompts directly. It does not add a database table, service, agent, model provider, embedding workflow, background process or automatic scan of a user's history.
 
 ## 2. Integration architecture
 
 ```text
 ChatGPT / MCP client
-  ├─ reads static Applied Science resources
+  ├─ reads static Applied Science resources directly, or through catalog tools
   │    ├─ methodology index, standards, contract
   │    └─ one selected methodology document
-  ├─ renders prompt: scientific_reflection
+  ├─ renders prompt: scientific_reflection directly, or through a catalog tool
   │    └─ chooses scope, consent, data and method
   └─ calls existing owned-data tools only when needed
        └─ LifeLog MCP → ownership-scoped services/repositories → PostgreSQL
@@ -32,6 +32,19 @@ The resource and prompt registrations are imported at startup from `app/main.py`
 | `lifelog://applied-science/methodology/{methodology_id}` | one full selected methodology | only 31 explicit identifiers are allowlisted |
 
 The methodology resource is a URI template, not a filesystem reader. An unknown identifier, including a traversal-like value, is rejected. Valid identifiers are the filenames without `.md` listed in [methodology_index.md](methodology_index.md), for example `decision_journal`, `habit_theory` and `n_of_1`.
+
+### Tool-only client access
+
+Some MCP hosts expose only tools to the model. The server therefore also publishes four read-only tools, registered from `app/tools/mcp_catalog.py`:
+
+| Tool | Input | Result | Safety boundary |
+|---|---|---|---|
+| `lifelog_list_resources` | none | static resource metadata and URI templates | reads the FastMCP resource registry only |
+| `lifelog_read_resource` | exact `uri` | URI, MIME type, UTF-8 content and byte count | static URI or the existing 31-item methodology allowlist only; no file paths |
+| `lifelog_list_prompts` | none | prompt names, descriptions and declared arguments | reads the FastMCP prompt registry only |
+| `lifelog_get_prompt` | `name`, optional string `arguments` map | MCP-compatible `description` and `messages` | prompt name must be registered; prompt is rendered by FastMCP, not copied |
+
+Both direct MCP operations and these tools use the same FastMCP registrations. Resource responses have a 128 KiB limit and prompt responses a 64 KiB limit; the server rejects an oversized response rather than silently truncating it. The catalog tools do not accept user identifiers, do not open a database session, and cannot read arbitrary paths.
 
 ## 4. Scientific Reflection Prompt
 
@@ -123,6 +136,7 @@ If, for example, an attribution explanation and a situational/social explanation
 | A–F prompt behaviour | prompt text requires bounded retrieval, alternatives, insufficient-data disclosure and Level 3 confirmation | covered by `tests/test_applied_science_integration.py` |
 | G. User-data isolation | new resources have no DB/user input; existing tool isolation remains enforced by request-user checks | static resource path allowlist tested; existing ownership tests retained |
 | H. Library access | static resource list and methodology URI template expose index, standards, contract and selected full document | covered by `tests/test_applied_science_integration.py` |
+| I. Tool-only library access | catalog tools list and render registered resources/prompts, including all 31 methodology URIs | covered by `tests/test_mcp_catalog_tools.py` |
 
 These are integration-contract tests, not tests of an autonomous model's reasoning. The server intentionally delegates the final scientific judgement to ChatGPT under the prompt and contract.
 

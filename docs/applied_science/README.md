@@ -32,7 +32,7 @@ Applied Science — справочная библиотека научных м�
 
 ## Статус реализации
 
-Этапы 1–3 завершены: 31 методика, научные стандарты, Scientific Reflection Contract, статические MCP resources и MCP prompt `scientific_reflection`. Описание доступа и границ интеграции находится в [integration guide](integration_guide.md). Не добавлялись новые data-tools, схема БД, миграции, зависимости, сервисы или фоновые процессы.
+Этапы 1–3 завершены: 31 методика, научные стандарты, Scientific Reflection Contract, статические MCP resources и MCP prompt `scientific_reflection`. Для MCP-клиентов, которые предоставляют модели только tools, доступны read-only инструменты `lifelog_list_resources`, `lifelog_read_resource`, `lifelog_list_prompts` и `lifelog_get_prompt`; они используют те же регистрации, не читают произвольные файлы и не работают с пользовательской БД. Описание доступа и границ интеграции находится в [integration guide](integration_guide.md). Не добавлялись схема БД, миграции, зависимости, сервисы или фоновые процессы.
 
 ## Future Validation — Stage 4
 
