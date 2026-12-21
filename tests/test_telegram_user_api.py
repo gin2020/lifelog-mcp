@@ -124,6 +124,9 @@ class TelegramUserApiTestCase(unittest.TestCase):
             def __exit__(self, *args):
                 pass
 
+            def scalar(self, query):
+                return None
+
             def query(self, model):
                 return FakeQuery()
 
@@ -161,6 +164,7 @@ class TelegramUserApiTestCase(unittest.TestCase):
         runtime = SimpleNamespace(
             url="tg://login?token=runtime-token",
             qr_expires_at=datetime.now(timezone.utc) + timedelta(minutes=1),
+            deadline=datetime.now(timezone.utc) + timedelta(minutes=10),
         )
         with patch.object(service, "_load_flow", return_value=flow), patch.object(
             telegram_qr_runtime, "current", return_value=runtime

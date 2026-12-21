@@ -135,7 +135,7 @@ class MaxUserApi:
             }
             if qr_provider is not None:
                 kwargs["qr_provider"] = qr_provider
-                from pymax import QrAuthFlow
+                from app.services.max_qr_flow import QrAuthFlow
 
                 kwargs["auth_flow"] = QrAuthFlow(
                     qr_provider,
@@ -161,6 +161,8 @@ class MaxUserApi:
     async def start(handle: MaxClientHandle) -> None:
         try:
             await handle.client.start()
+        except MaxUserApiError:
+            raise
         except Exception as error:
             raise translate_max_error(error, "running the MAX client") from error
 
@@ -530,11 +532,21 @@ def translate_max_error(error: Exception, operation: str) -> MaxUserApiError:
             "MAX requires a 2FA password; headless QR authorization cannot continue",
             code="2fa_required",
         )
+    # TimeoutError is a subclass of OSError.
+    if isinstance(error, TimeoutError):
+        return MaxUserApiError(f"MAX timed out while {operation}", code="timeout")
     if isinstance(error, (ConnectionError, EOFError, OSError)):
         return MaxUserApiError(f"MAX connection failed while {operation}", code="connection_error")
-    if isinstance(error, (TimeoutError,)):
-        return MaxUserApiError(f"MAX timed out while {operation}", code="timeout")
+    if isinstance(error, RuntimeError):
+        if str(error) == "Authentication failed: no token received":
+            return MaxUserApiError("MAX did not issue a login token", code="no_login_token")
+        if str(error) == "Login response does not contain profile":
+            return MaxUserApiError("MAX did not return the account profile", code="identity_missing")
     name = error.__class__.__name__
+    if name == "ValidationError":
+        return MaxUserApiError("Unexpected MAX response format", code="invalid_response")
+    if name in {"ConnectionClosed", "ConnectionClosedError", "ConnectionClosedOK"}:
+        return MaxUserApiError(f"MAX connection closed while {operation}", code="connection_error")
     if name in {"InvalidTokenError", "AuthError", "LoginTokenInvalidError"}:
         return MaxUserApiError("The MAX session is no longer authorized", code="session_invalid")
     if name in {"QrExpiredError", "AuthTrackExpiredError"}:

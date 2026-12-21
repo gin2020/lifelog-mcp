@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <style>
+    :root { color-scheme: light dark; font: 15px system-ui, sans-serif }
+    body { margin: 0; padding: 16px; text-align: center }
+    h1 { font-size: 18px; margin: 0 0 12px }
+    img { width: min(100%, 320px); height: auto; image-rendering: pixelated }
+    p { margin: 8px 0 0; font-variant-numeric: tabular-nums }
+  </style>
+</head>
+<body>
+  <h1 id="title">Вход по QR-коду</h1>
+  <img id="qr" hidden alt="QR-код для входа" draggable="false">
+  <p id="status">Получаем код…</p>
+  <script>
+    const qr = document.getElementById("qr");
+    const statusLine = document.getElementById("status");
+    let timer;
+    function clearCode(text) {
+      clearInterval(timer);
+      qr.hidden = true;
+      qr.removeAttribute("src");
+      statusLine.textContent = text;
+    }
+    function render(data, meta) {
+      if (!data?.provider) return;
+      const name = data.provider === "max" ? "MAX" : "Telegram";
+      document.getElementById("title").textContent = "Вход в " + name;
+      const states = {
+        connected: "Вход выполнен", failed: "Не удалось войти", cancelled: "Вход отменён",
+        password_required: "Требуется пароль", expired: "Срок действия кода истёк"
+      };
+      clearCode(states[data.status] || "Запросите актуальный код для этой попытки входа.");
+      const expiry = Date.parse(data.expires_at);
+      if (data.status !== "pending" || !Number.isFinite(expiry) ||
+          !/^iVBORw0KGgo[A-Za-z0-9+/=]+$/.test(meta?.qrPng)) return;
+      function tick() {
+        const seconds = Math.ceil((expiry - Date.now()) / 1000);
+        if (seconds <= 0) return clearCode(states.expired);
+        statusLine.textContent = "Осталось " + seconds + " с. Не пересылайте код.";
+      }
+      if (expiry <= Date.now()) return clearCode(states.expired);
+      qr.src = "data:image/png;base64," + meta.qrPng;
+      qr.hidden = false;
+      timer = setInterval(tick, 1000);
+      tick();
+    }
+    window.addEventListener("message", event => {
+      if (event.source !== window.parent || event.data?.jsonrpc !== "2.0") return;
+      const {id, result, method, params} = event.data;
+      if (id === "qr-init" && result) {
+        window.parent.postMessage({jsonrpc:"2.0", method:"ui/notifications/initialized", params:{}}, "*");
+      }
+      if (method === "ui/notifications/tool-result") render(params?.structuredContent, params?._meta);
+    });
+    window.parent.postMessage({jsonrpc:"2.0", id:"qr-init", method:"ui/initialize", params:{
+      protocolVersion:"2026-01-26", capabilities:{}, clientInfo:{name:"lifelog-login", version:"1.0.0"}
+    }}, "*");
+    render(window.openai?.toolOutput, window.openai?.toolResponseMetadata);
+  </script>
+</body>
+</html>

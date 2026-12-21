@@ -1,0 +1,3 @@
+-r requirements.txt
+# Independent offline decoder for the QR round-trip tests.
+zxing-cpp>=2.3,<4

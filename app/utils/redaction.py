@@ -22,6 +22,14 @@ _TELEGRAM_BOT_URL = re.compile(
     r"(?P<token>[^\s/?#\"'<>]+)",
     re.IGNORECASE,
 )
+# QR links are short-lived bearer credentials. Do not retain them in _SECRET_VALUES.
+_QR_LINK = re.compile(
+    r"""(?:tg://login|max://|https?://(?:[\w-]+\.)*(?:max\.ru|oneme\.ru)/|"""
+    r"""tg%3A%2F%2Flogin|max%3A%2F%2F|https?%3A%2F%2F(?:[\w-]+\.)*(?:max\.ru|oneme\.ru)%2F)[^\s"'<>]*""",
+    re.IGNORECASE,
+)
+_QR_FIELD = re.compile(r"""(\bqr_?(?:url|link)\b["']?\s*[:=]\s*["']?)[^\s"'<>]+""", re.IGNORECASE)
+_PNG_DATA = re.compile(r"iVBORw0KGgo[A-Za-z0-9+/=]{32,}")
 _AUTH_HEADER = re.compile(
     r"(?P<prefix>\b(?:authorization|proxy-authorization|x-telegram-bot-api-secret-token)\b\s*[:=]\s*)"
     r"(?P<value>[^\s,;]+)",
@@ -45,6 +53,9 @@ def redact_secrets(value: object) -> str:
     """Return a safe representation of a value for logs and diagnostics."""
     text = str(value)
     text = _TELEGRAM_BOT_URL.sub(rf"\g<prefix>{REDACTED}", text)
+    text = _QR_LINK.sub(REDACTED, text)
+    text = _QR_FIELD.sub(rf"\1{REDACTED}", text)
+    text = _PNG_DATA.sub(REDACTED, text)
     text = _AUTH_HEADER.sub(rf"\g<prefix>{REDACTED}", text)
     text = _CONNECTION_PASSWORD.sub(rf"\g<prefix>{REDACTED}\g<suffix>", text)
 
@@ -60,12 +71,16 @@ def redact_secrets(value: object) -> str:
 
 def _redact_record(record: logging.LogRecord) -> logging.LogRecord:
     """Sanitize a record before any handler can format it."""
-    try:
-        message = record.getMessage()
-    except Exception:
-        message = repr(record.msg)
-    record.msg = redact_secrets(message)
-    record.args = ()
+    if record.name == "uvicorn.access" and isinstance(record.args, tuple) and len(record.args) == 5:
+        # Uvicorn's AccessFormatter unpacks these five arguments itself.
+        record.args = tuple(redact_secrets(arg) if isinstance(arg, str) else arg for arg in record.args)
+    else:
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = repr(record.msg)
+        record.msg = redact_secrets(message)
+        record.args = ()
 
     if record.exc_info:
         exception_text = logging.Formatter().formatException(record.exc_info)

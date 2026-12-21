@@ -13,6 +13,7 @@ from app.config.settings import Settings, get_settings
 from app.db.database import SessionLocal
 from app.db.models.max_user import MaxAccount, MaxAuthFlow
 from app.db.repositories.max_user_repository import is_expired
+from app.services.auth_qr import qr_payload
 from app.services.max_session_crypto import MaxSessionCrypto
 from app.services.max_user_api import MaxClientHandle, MaxUserApi, MaxUserApiError
 
@@ -28,6 +29,8 @@ _FLOW_FAILURE_CODES = {
     "auth_error",
     "2fa_required",
     "identity_missing",
+    "no_login_token",
+    "invalid_response",
     "max_error",
     "already_linked",
     "identity_changed",
@@ -51,9 +54,12 @@ class MaxQrHandler:
 
     def __init__(self) -> None:
         self.url: str | None = None
+        self.expires_at: datetime | None = None
+        self.stage = "connect"
         self.ready = asyncio.Event()
 
     async def show_qr(self, qr_url: str) -> None:
+        self.stage = "poll_qr"
         self.url = qr_url
         self.ready.set()
 
@@ -132,6 +138,8 @@ class MaxUserAuthService:
 
             @handle.client.on_start()
             async def _authorized(_client) -> None:
+                qr.stage = "authorized"
+                qr.url = None
                 runtime.authorized.set()
 
             max_qr_runtime._runtimes[(user_id, flow_id)] = runtime
@@ -170,7 +178,7 @@ class MaxUserAuthService:
             with suppress(asyncio.CancelledError):
                 await qr_wait
 
-        return {"flow_id": str(flow_id), "status": "qr_code_required", "qr_url": qr.url, "expires_at": deadline.isoformat()}
+        return qr_payload(flow_id, "qr_code_required", qr.url, qr.expires_at or deadline, deadline)
 
     async def _run_qr(self, runtime: MaxQrRuntime, account_id: int | None) -> None:
         runtime.client_task = asyncio.create_task(self._api.start(runtime.handle), name=f"max-client-{runtime.flow_id}")
@@ -184,23 +192,21 @@ class MaxUserAuthService:
             )
             if not done:
                 raise MaxUserAuthError("The MAX QR code expired; start a new authorization flow", code="qr_expired")
-            if runtime.client_task in done:
+            # A WebSocket can close just after on_start. A verified profile and
+            # session are still usable even if the long-running task also ended.
+            if not runtime.authorized.is_set():
                 self._raise_task_error(runtime.client_task)
-                if not runtime.authorized.is_set():
-                    raise MaxUserAuthError("MAX authorization ended before login", code="auth_error")
+                raise MaxUserAuthError("MAX authorization ended before login", code="auth_error")
+            runtime.qr.stage = "persist"
             self._finish(runtime, account_id)
         except asyncio.CancelledError:
             raise
         except Exception as error:
             safe_error = self._safe_auth_error(error)
             self._mark_flow_failure(runtime.flow_id, safe_error.code)
-            logger.info(
-                "MAX QR authorization failed: user_id=%s flow_id=%s error_code=%s exception_class=%s",
-                runtime.user_id,
-                runtime.flow_id,
-                safe_error.code,
-                error.__class__.__name__,
-            )
+            self._log_failure(runtime, error, safe_error.code)
+            if error is safe_error:
+                raise
             raise safe_error from error
         finally:
             if authorized_wait is not None and not authorized_wait.done():
@@ -210,6 +216,25 @@ class MaxUserAuthService:
                     await authorized_wait
             await self._stop_runtime_client(runtime)
             max_qr_runtime._runtimes.pop((runtime.user_id, runtime.flow_id), None)
+
+    @staticmethod
+    def _log_failure(runtime: MaxQrRuntime, error: Exception, code: str) -> None:
+        # Never log exception strings, validation inputs, frames' locals or provider responses.
+        cause = error
+        while isinstance(cause, (MaxUserAuthError, MaxUserApiError)) and cause.__cause__ not in (None, cause):
+            cause = cause.__cause__
+        trace = cause.__traceback__
+        while trace and trace.tb_next:
+            trace = trace.tb_next
+        opcode = getattr(cause, "opcode", None)
+        logger.warning(
+            "MAX QR authorization failed: flow_id=%s stage=%s error_code=%s exception_class=%s "
+            "function=%s line=%s opcode=%s authorized=%s",
+            runtime.flow_id, runtime.qr.stage, code if code in _FLOW_FAILURE_CODES else "max_error",
+            type(cause).__name__, trace.tb_frame.f_code.co_name if trace else "unknown",
+            trace.tb_lineno if trace else 0, int(opcode) if isinstance(opcode, int) else None,
+            runtime.authorized.is_set(),
+        )
 
     async def _stop_runtime_client(self, runtime: MaxQrRuntime) -> None:
         client_task = runtime.client_task
@@ -246,6 +271,8 @@ class MaxUserAuthService:
             task.result()
         except asyncio.CancelledError as error:
             raise MaxUserAuthError("MAX authorization was cancelled", code="auth_error") from error
+        except MaxUserAuthError:
+            raise
         except Exception as error:
             raise cls._safe_auth_error(error) from error
 
@@ -265,6 +292,8 @@ class MaxUserAuthService:
             "auth_error": "MAX authorization failed",
             "2fa_required": "MAX requires a 2FA password; headless QR authorization cannot continue",
             "identity_missing": "MAX did not return an account identity or session",
+            "no_login_token": "MAX did not issue a login token after confirmation",
+            "invalid_response": "MAX returned an unexpected response format",
             "max_error": "MAX authorization failed",
             "already_linked": "This MAX account is already linked. Check max_list_accounts before reconnecting by account_id.",
             "identity_changed": "The scanned MAX account does not match the selected account_id",
@@ -353,14 +382,20 @@ class MaxUserAuthService:
                 return {"flow_id": str(flow_id), "status": "cancelled"}
             if flow.status in _FLOW_FAILURE_CODES:
                 if flow.status == "qr_expired":
-                    return {"flow_id": str(flow_id), "status": "expired", "error_code": flow.status, "error": self._failure_message(flow.status)}
+                    return {"flow_id": str(flow_id), "status": "expired", "expires_in_seconds": 0, "error_code": flow.status, "error": self._failure_message(flow.status)}
                 return {"flow_id": str(flow_id), "status": "failed", "error_code": flow.status, "error": self._failure_message(flow.status)}
             runtime = max_qr_runtime.current(user_id, flow_id)
             if is_expired(flow.expires_at) or runtime is None:
                 flow.status = "qr_expired"
                 db.commit()
-                return {"flow_id": str(flow_id), "status": "expired", "error_code": "qr_expired", "error": self._failure_message("qr_expired")}
-            return {"flow_id": str(flow_id), "status": "pending", "qr_url": runtime.qr.url, "expires_at": flow.expires_at.isoformat()}
+                return {"flow_id": str(flow_id), "status": "expired", "expires_in_seconds": 0, "error_code": "qr_expired", "error": self._failure_message("qr_expired")}
+            qr = runtime.qr
+            if qr.url and qr.expires_at and is_expired(qr.expires_at):
+                flow.status = "qr_expired"
+                db.commit()
+                return {"flow_id": str(flow_id), "status": "expired", "expires_in_seconds": 0, "error_code": "qr_expired",
+                        "error": self._failure_message("qr_expired")}
+            return qr_payload(flow_id, "pending", qr.url, qr.expires_at or runtime.deadline, runtime.deadline)
 
     async def cancel(self, user_id: int, flow_id: UUID) -> bool:
         await max_qr_runtime.cancel(user_id, flow_id)

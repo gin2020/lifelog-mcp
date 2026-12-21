@@ -9,7 +9,8 @@ from uuid import UUID
 
 from telethon.errors import SessionPasswordNeededError
 
-from app.services.telegram_user_api import TelegramUserApi, TelegramUserApiError, translate_telegram_error
+from app.services.auth_qr import as_utc
+from app.services.telegram_user_api import TelegramUserApi, translate_telegram_error
 
 if TYPE_CHECKING:
     from app.services.telegram_user_auth import TelegramUserAuthService
@@ -61,7 +62,7 @@ class TelegramQrRuntimeManager:
                 client=client,
                 qr_login=qr_login,
                 url=qr_login.url,
-                expires_at=qr_login.expires,
+                expires_at=as_utc(qr_login.expires),
                 session=client.session.save(),
             )
         except Exception:
@@ -97,7 +98,13 @@ class TelegramQrRuntimeManager:
 
     async def cancel_user(self, user_id: int, account_id: int | None = None, account_label: str | None = None) -> None:
         """Cancel QR tasks for a legacy user flow or one selected account."""
-        keys = [key for key, runtime in self._runtimes.items() if key[0] == user_id and (account_id is not None and runtime.account_id == account_id or account_id is None and account_label is None or account_id is None and runtime.account_label == account_label)]
+        keys = [
+            key for key, runtime in self._runtimes.items()
+            if key[0] == user_id and (
+                (account_id is None and account_label is None)
+                or (runtime.account_id == account_id and (account_id is not None or runtime.account_label == account_label))
+            )
+        ]
         for key in keys:
             await self.cancel(*key)
 
@@ -155,13 +162,13 @@ class TelegramQrRuntimeManager:
                     return
         except asyncio.CancelledError:
             raise
-        except TelegramUserApiError as error:
-            service._expire_flow(flow_id)
-            logger.info("Telegram QR runtime failed: user_id=%s flow_id=%s rpc_error_class=%s", user_id, flow_id, error.__cause__.__class__.__name__ if error.__cause__ else error.__class__.__name__)
         except Exception as error:
-            translate_telegram_error(error, "waiting for QR authorization")
-            service._expire_flow(flow_id)
-            logger.info("Telegram QR runtime failed: user_id=%s flow_id=%s rpc_error_class=%s", user_id, flow_id, error.__class__.__name__)
+            code = getattr(error, "code", None)
+            if code not in ("already_linked", "identity_changed", "label_in_use"):
+                code = "expired" if translate_telegram_error(error, "waiting for QR authorization").code == "qr_expired" else "auth_error"
+            service._expire_flow(flow_id, code)
+            logger.info("Telegram QR runtime failed: flow_id=%s error_code=%s rpc_error_class=%s", flow_id, code, type(error).__name__)
+            return
         finally:
             if key in self._runtimes:
                 self._runtimes.pop(key, None)
@@ -174,7 +181,7 @@ class TelegramQrRuntimeManager:
     def _update_runtime_qr(runtime: QrRuntime | None, qr_login: Any) -> None:
         if runtime is not None:
             runtime.url = qr_login.url
-            runtime.qr_expires_at = qr_login.expires
+            runtime.qr_expires_at = as_utc(qr_login.expires)
 
 
 telegram_qr_runtime = TelegramQrRuntimeManager()

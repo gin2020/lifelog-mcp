@@ -5,6 +5,7 @@ from uuid import UUID
 from app.core.dependencies import get_request_user_id
 from app.core.mcp import mcp
 from app.db.database import SessionLocal
+from app.tools.auth_qr import AuthResult, auth_result
 from app.services.max_user_auth import MaxUserAuthError, MaxUserAuthService
 from app.services.max_user_service import MaxUserService, MaxUserServiceError
 
@@ -15,26 +16,29 @@ def _user_id() -> int:
 
 
 @mcp.tool()
-async def max_connect(operation: str, flow_id: str | None = None, account_id: int | None = None, account_label: str | None = None) -> dict[str, object]:
+async def max_connect(operation: str, flow_id: str | None = None, account_id: int | None = None, account_label: str | None = None) -> AuthResult:
     """Use qr_start to add a MAX account with a new account_label (optional only for the first).
     To refresh an existing session, pass its account_id and scan with the same MAX identity.
-    Use qr_status or cancel with flow_id. For already_linked, check max_list_accounts.
+    Use qr_status with flow_id to retrieve the current PNG without starting another login.
+    Display the supplied private image directly. Never print qr_url or send it to a QR service.
+    Check expires_in_seconds. Use cancel with flow_id to stop. For already_linked, check max_list_accounts.
+    If the image is hidden, use auth_qr_preview with this flow_id.
     """
     service = MaxUserAuthService()
     user_id = _user_id()
     try:
         if operation == "qr_start":
-            return await service.qr_start(user_id, account_id, account_label)
+            return auth_result(await service.qr_start(user_id, account_id, account_label))
         if flow_id is None:
             raise MaxUserAuthError("flow_id is required")
         parsed = UUID(flow_id)
         if operation == "qr_status":
-            return await service.qr_status(user_id, parsed)
+            return auth_result(await service.qr_status(user_id, parsed))
         if operation == "cancel":
-            return {"flow_id": flow_id, "status": "cancelled" if await service.cancel(user_id, parsed) else "not_found"}
+            return auth_result({"flow_id": flow_id, "status": "cancelled" if await service.cancel(user_id, parsed) else "not_found"})
         raise MaxUserAuthError("operation must be qr_start, qr_status, or cancel")
     except (MaxUserAuthError, ValueError) as error:
-        raise RuntimeError(str(error)) from error
+        raise RuntimeError(str(error)) from None
 
 
 @mcp.tool()

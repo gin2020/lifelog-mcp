@@ -7,6 +7,7 @@ from uuid import UUID
 from app.core.dependencies import get_request_user_id
 from app.core.mcp import mcp
 from app.db.database import SessionLocal
+from app.tools.auth_qr import AuthResult, auth_result
 from app.services.telegram_user_auth import TelegramUserAuthError, TelegramUserAuthService
 from app.services.telegram_user_service import TelegramUserService, TelegramUserServiceError
 
@@ -33,37 +34,43 @@ def _user_id() -> int:
 
 
 @mcp.tool()
-async def telegram_connect(operation: str, phone: str | None = None, flow_id: str | None = None, code: str | None = None, password: str | None = None, account_id: int | None = None, account_label: str | None = None) -> dict[str, object]:
-    """Start or continue staged Telegram User API authorization."""
+async def telegram_connect(operation: str, phone: str | None = None, flow_id: str | None = None, code: str | None = None, password: str | None = None, account_id: int | None = None, account_label: str | None = None) -> AuthResult:
+    """Use qr_start to add a Telegram account, optionally with a new account_label.
+    Use account_id only to refresh the same account. Poll qr_status with the returned flow_id.
+    Both return a private PNG image and expires_in_seconds while the QR is available.
+    Display the image directly. Never print qr_url or send it to a QR service.
+    Phone login uses start and submit_code. Use submit_2fa if requested, or cancel to stop.
+    If the image is hidden, use auth_qr_preview with this flow_id.
+    """
     service = TelegramUserAuthService()
     user_id = _user_id()
     try:
         if operation == "start":
             if phone is None:
                 raise TelegramUserAuthError("phone is required for start")
-            return await service.start(user_id, phone, account_id, account_label)
+            return auth_result(await service.start(user_id, phone, account_id, account_label))
         if operation == "qr_start":
-            return await service.qr_start(user_id, account_id, account_label)
+            return auth_result(await service.qr_start(user_id, account_id, account_label))
         if flow_id is None:
             raise TelegramUserAuthError("flow_id is required")
         parsed = UUID(flow_id)
         if operation == "qr_status":
-            return await service.qr_status(user_id, parsed)
+            return auth_result(await service.qr_status(user_id, parsed))
         if operation == "cancel":
-            return {"flow_id": flow_id, "status": "cancelled" if await service.cancel(user_id, parsed) else "not_found"}
+            return auth_result({"flow_id": flow_id, "status": "cancelled" if await service.cancel(user_id, parsed) else "not_found"})
         if operation == "submit_code":
             if code is None:
                 raise TelegramUserAuthError("code is required")
-            return await service.submit_code(user_id, parsed, code)
+            return auth_result(await service.submit_code(user_id, parsed, code))
         if operation == "submit_2fa":
             if password is None:
                 raise TelegramUserAuthError("password is required")
-            return await service.submit_2fa(user_id, parsed, password)
+            return auth_result(await service.submit_2fa(user_id, parsed, password))
         raise TelegramUserAuthError(
             "operation must be start, submit_code, submit_2fa, qr_start, qr_status, or cancel"
         )
     except (TelegramUserAuthError, ValueError) as error:
-        raise RuntimeError(str(error)) from error
+        raise RuntimeError(str(error)) from None
 
 
 @mcp.tool()
