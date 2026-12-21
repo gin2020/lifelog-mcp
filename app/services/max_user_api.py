@@ -91,13 +91,13 @@ class MaxUserApi:
         if self._client_factory is not None:
             return self._client_factory
         try:
-            from pymax import WebClient
+            from app.services.max_login import MaxWebClient
         except ImportError as error:
             raise MaxUserApiError(
                 "PyMax is not installed; install the maxapi-python dependency",
                 code="dependency_missing",
             ) from error
-        return WebClient
+        return MaxWebClient
 
     def _extra_config(self, device_id: str | None = None) -> Any:
         try:

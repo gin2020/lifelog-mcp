@@ -52,7 +52,8 @@ class MaxUserAuthError(RuntimeError):
 class MaxQrHandler:
     """Capture the QR URL without printing it or blocking the auth flow."""
 
-    def __init__(self) -> None:
+    def __init__(self, flow_id: UUID | None = None) -> None:
+        self.flow_id = flow_id
         self.url: str | None = None
         self.expires_at: datetime | None = None
         self.stage = "connect"
@@ -120,7 +121,7 @@ class MaxUserAuthService:
         flow_id = uuid4()
         now = datetime.now(timezone.utc)
         deadline = now + timedelta(seconds=self._settings.max_user_auth_flow_ttl_seconds)
-        qr = MaxQrHandler()
+        qr = MaxQrHandler(flow_id)
         handle = self._api.create_client(qr_provider=qr)
         runtime = MaxQrRuntime(user_id, flow_id, handle, qr, deadline)
         try:
