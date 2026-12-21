@@ -6,11 +6,13 @@ from datetime import datetime, timedelta, timezone
 import logging
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 
 from app.config.settings import Settings, get_settings
 from app.db.database import SessionLocal
 from app.db.models.max_user import MaxAccount, MaxAuthFlow
+from app.db.repositories.max_user_repository import is_expired
 from app.services.max_session_crypto import MaxSessionCrypto
 from app.services.max_user_api import MaxClientHandle, MaxUserApi, MaxUserApiError
 
@@ -27,6 +29,9 @@ _FLOW_FAILURE_CODES = {
     "2fa_required",
     "identity_missing",
     "max_error",
+    "already_linked",
+    "identity_changed",
+    "label_in_use",
 }
 
 
@@ -74,25 +79,6 @@ class MaxQrRuntimeManager:
     def current(self, user_id: int, flow_id: UUID) -> MaxQrRuntime | None:
         return self._runtimes.get((user_id, flow_id))
 
-    async def cancel_user(self, user_id: int, account_id: int | None = None, account_label: str | None = None) -> None:
-        runtimes = list(self._runtimes.values())
-        for runtime in runtimes:
-            if runtime.user_id != user_id:
-                continue
-            if account_id is not None and self._flow_matches(runtime.flow_id, account_id, account_label):
-                await self.cancel(user_id, runtime.flow_id)
-            elif account_id is None and account_label is None:
-                await self.cancel(user_id, runtime.flow_id)
-
-    @staticmethod
-    def _flow_matches(flow_id: UUID, account_id: int | None, account_label: str | None) -> bool:
-        # The durable flow row is authoritative for the optional account scope.
-        with SessionLocal() as db:
-            flow = db.get(MaxAuthFlow, flow_id)
-            if flow is None:
-                return False
-            return (account_id is not None and flow.account_id == account_id) or (account_id is None and flow.account_label == account_label)
-
     async def cancel(self, user_id: int, flow_id: UUID) -> None:
         runtime = self._runtimes.pop((user_id, flow_id), None)
         if runtime is None:
@@ -120,8 +106,11 @@ class MaxUserAuthService:
         self._crypto = MaxSessionCrypto(self._settings)
 
     async def qr_start(self, user_id: int, account_id: int | None = None, account_label: str | None = None) -> dict[str, object]:
+        if account_label is not None:
+            account_label = self._normalize_label(account_label)
         self._validate_target(user_id, account_id, account_label)
-        await max_qr_runtime.cancel_user(user_id)
+        if account_id is None and account_label is None:
+            account_label = "legacy"
         flow_id = uuid4()
         now = datetime.now(timezone.utc)
         deadline = now + timedelta(seconds=self._settings.max_user_auth_flow_ttl_seconds)
@@ -130,12 +119,12 @@ class MaxUserAuthService:
         runtime = MaxQrRuntime(user_id, flow_id, handle, qr, deadline)
         try:
             with SessionLocal() as db:
-                self._cancel_active_flows(db, user_id, account_id, account_label)
+                cancelled = self._cancel_active_flows(db, user_id, account_id, account_label)
                 db.add(MaxAuthFlow(
                     id=flow_id,
                     user_id=user_id,
                     account_id=account_id,
-                    account_label=account_label.strip() if account_label else None,
+                    account_label=account_label,
                     status="qr_code_required",
                     expires_at=deadline,
                 ))
@@ -146,12 +135,15 @@ class MaxUserAuthService:
                 runtime.authorized.set()
 
             max_qr_runtime._runtimes[(user_id, flow_id)] = runtime
-            runtime.task = asyncio.create_task(self._run_qr(runtime, account_id, account_label), name=f"max-qr-{user_id}-{flow_id}")
+            runtime.task = asyncio.create_task(self._run_qr(runtime, account_id), name=f"max-qr-{user_id}-{flow_id}")
             runtime.task.add_done_callback(self._consume_task_exception)
         except Exception:
             max_qr_runtime._runtimes.pop((user_id, flow_id), None)
             await handle.close()
             raise
+
+        for previous in cancelled:
+            await max_qr_runtime.cancel(user_id, previous)
 
         qr_wait = asyncio.create_task(qr.ready.wait(), name=f"max-qr-ready-{flow_id}")
         try:
@@ -180,7 +172,7 @@ class MaxUserAuthService:
 
         return {"flow_id": str(flow_id), "status": "qr_code_required", "qr_url": qr.url, "expires_at": deadline.isoformat()}
 
-    async def _run_qr(self, runtime: MaxQrRuntime, account_id: int | None, account_label: str | None) -> None:
+    async def _run_qr(self, runtime: MaxQrRuntime, account_id: int | None) -> None:
         runtime.client_task = asyncio.create_task(self._api.start(runtime.handle), name=f"max-client-{runtime.flow_id}")
         authorized_wait: asyncio.Task | None = None
         try:
@@ -196,7 +188,7 @@ class MaxUserAuthService:
                 self._raise_task_error(runtime.client_task)
                 if not runtime.authorized.is_set():
                     raise MaxUserAuthError("MAX authorization ended before login", code="auth_error")
-            await self._finish(runtime, account_id, account_label)
+            self._finish(runtime, account_id)
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -274,41 +266,62 @@ class MaxUserAuthService:
             "2fa_required": "MAX requires a 2FA password; headless QR authorization cannot continue",
             "identity_missing": "MAX did not return an account identity or session",
             "max_error": "MAX authorization failed",
+            "already_linked": "This MAX account is already linked. Check max_list_accounts before reconnecting by account_id.",
+            "identity_changed": "The scanned MAX account does not match the selected account_id",
+            "label_in_use": "MAX account label is already in use",
         }.get(code, "MAX authorization failed")
 
-    @classmethod
-    def _mark_flow_failure(cls, flow_id: UUID, code: str) -> None:
+    @staticmethod
+    def _mark_flow_failure(flow_id: UUID, code: str) -> None:
         status = code if code in _FLOW_FAILURE_CODES else "max_error"
         with SessionLocal() as db:
-            flow = db.get(MaxAuthFlow, flow_id)
-            if flow is not None and flow.status == "qr_code_required":
-                flow.status = status
-                db.commit()
+            db.execute(update(MaxAuthFlow).where(
+                MaxAuthFlow.id == flow_id, MaxAuthFlow.status == "qr_code_required",
+            ).values(status=status))
+            db.commit()
 
-    async def _finish(self, runtime: MaxQrRuntime, account_id: int | None, account_label: str | None) -> dict[str, object]:
+    @classmethod
+    def _account_conflict(cls, error: IntegrityError) -> MaxUserAuthError:
+        # A concurrent QR or rename can win after validation.
+        constraint = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+        if constraint == "uq_max_account_max_user_id" or "max_accounts.max_user_id" in str(error.orig):
+            code = "already_linked"
+        elif constraint == "uq_max_account_user_label" or "max_accounts.user_id, max_accounts.label" in str(error.orig):
+            code = "label_in_use"
+        else:
+            raise error
+        return MaxUserAuthError(cls._failure_message(code), code=code)
+
+    def _finish(self, runtime: MaxQrRuntime, account_id: int | None) -> None:
         profile = self._api.profile_from_client(runtime.handle.client)
         max_user_id = profile.get("max_user_id")
         session_blob = runtime.handle.read_session()
-        if not isinstance(max_user_id, int) or not session_blob:
+        if type(max_user_id) is not int or not session_blob:
             raise MaxUserAuthError("MAX did not return an account identity or session", code="identity_missing")
         now = datetime.now(timezone.utc)
         with SessionLocal() as db:
-            flow = db.get(MaxAuthFlow, runtime.flow_id)
-            account = None
-            if account_id is not None:
-                account = db.scalar(select(MaxAccount).where(MaxAccount.id == account_id, MaxAccount.user_id == runtime.user_id).with_for_update())
-            elif account_label:
-                account = db.scalar(select(MaxAccount).where(MaxAccount.user_id == runtime.user_id, MaxAccount.label == account_label.strip()).with_for_update())
-            else:
-                accounts = list(db.scalars(select(MaxAccount).where(MaxAccount.user_id == runtime.user_id).with_for_update()))
-                if len(accounts) > 1:
-                    raise MaxUserAuthError("Multiple MAX accounts are connected; choose account_id")
-                account = accounts[0] if accounts else None
-            if account is None:
-                account = MaxAccount(user_id=runtime.user_id, label=(account_label or "legacy").strip())
+            flow = db.scalar(select(MaxAuthFlow).where(
+                MaxAuthFlow.id == runtime.flow_id,
+                MaxAuthFlow.user_id == runtime.user_id,
+                MaxAuthFlow.status == "qr_code_required",
+            ).with_for_update())
+            if flow is None or flow.account_id != account_id:
+                raise MaxUserAuthError("MAX authorization is no longer active", code="auth_error")
+            if is_expired(flow.expires_at):
+                raise MaxUserAuthError(self._failure_message("qr_expired"), code="qr_expired")
+
+            if account_id is None:
+                # A new QR is insert-only, even if the label was taken during scanning.
+                if db.scalar(select(MaxAccount.id).where(MaxAccount.max_user_id == max_user_id)) is not None:
+                    raise MaxUserAuthError(self._failure_message("already_linked"), code="already_linked")
+                account = MaxAccount(user_id=runtime.user_id, label=flow.account_label or "legacy", max_user_id=max_user_id)
                 db.add(account)
-                db.flush()
-            account.max_user_id = max_user_id
+            else:
+                account = db.scalar(select(MaxAccount).where(
+                    MaxAccount.id == account_id, MaxAccount.user_id == runtime.user_id,
+                ).with_for_update())
+                if account is None or account.max_user_id != max_user_id:
+                    raise MaxUserAuthError(self._failure_message("identity_changed"), code="identity_changed")
             account.device_id = getattr(getattr(runtime.handle.client, "extra_config", None), "device_id", None)
             account.phone = str(profile.get("phone")) if profile.get("phone") is not None else None
             account.display_name = profile.get("display_name")
@@ -317,34 +330,33 @@ class MaxUserAuthService:
             account.last_connected_at = now
             account.last_sync_at = now
             account.last_error = None
-            if flow is not None:
+            try:
+                db.flush()
                 flow.account_id = account.id
                 flow.status = "completed"
-            db.commit()
-            return {"flow_id": str(runtime.flow_id), "status": "connected", "account_id": account.id, "account_label": account.label, "max_user_id": str(max_user_id), "display_name": account.display_name}
+                db.commit()
+            except IntegrityError as error:
+                raise self._account_conflict(error) from None
 
     async def qr_status(self, user_id: int, flow_id: UUID) -> dict[str, object]:
         with SessionLocal() as db:
-            flow = db.scalar(select(MaxAuthFlow).where(MaxAuthFlow.id == flow_id, MaxAuthFlow.user_id == user_id))
+            flow = db.scalar(select(MaxAuthFlow).where(MaxAuthFlow.id == flow_id, MaxAuthFlow.user_id == user_id).with_for_update())
             if flow is None:
                 raise MaxUserAuthError("MAX authorization flow was not found")
             if flow.status == "completed":
-                return {"flow_id": str(flow_id), "status": "connected"}
+                result = {"flow_id": str(flow_id), "status": "connected"}
+                account = db.scalar(select(MaxAccount).where(MaxAccount.id == flow.account_id, MaxAccount.user_id == user_id))
+                if account is not None:
+                    result.update(account_id=account.id, account_label=account.label, max_user_id=account.max_user_id)
+                return result
             if flow.status == "cancelled":
                 return {"flow_id": str(flow_id), "status": "cancelled"}
             if flow.status in _FLOW_FAILURE_CODES:
                 if flow.status == "qr_expired":
                     return {"flow_id": str(flow_id), "status": "expired", "error_code": flow.status, "error": self._failure_message(flow.status)}
                 return {"flow_id": str(flow_id), "status": "failed", "error_code": flow.status, "error": self._failure_message(flow.status)}
-            expires_at = flow.expires_at
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
-            if expires_at <= datetime.now(timezone.utc):
-                flow.status = "qr_expired"
-                db.commit()
-                return {"flow_id": str(flow_id), "status": "expired", "error_code": "qr_expired", "error": self._failure_message("qr_expired")}
             runtime = max_qr_runtime.current(user_id, flow_id)
-            if runtime is None:
+            if is_expired(flow.expires_at) or runtime is None:
                 flow.status = "qr_expired"
                 db.commit()
                 return {"flow_id": str(flow_id), "status": "expired", "error_code": "qr_expired", "error": self._failure_message("qr_expired")}
@@ -353,7 +365,7 @@ class MaxUserAuthService:
     async def cancel(self, user_id: int, flow_id: UUID) -> bool:
         await max_qr_runtime.cancel(user_id, flow_id)
         with SessionLocal() as db:
-            flow = db.scalar(select(MaxAuthFlow).where(MaxAuthFlow.id == flow_id, MaxAuthFlow.user_id == user_id))
+            flow = db.scalar(select(MaxAuthFlow).where(MaxAuthFlow.id == flow_id, MaxAuthFlow.user_id == user_id).with_for_update())
             if flow is None or flow.status in {"cancelled", "completed", *_FLOW_FAILURE_CODES}:
                 return False
             flow.status = "cancelled"
@@ -392,31 +404,53 @@ class MaxUserAuthService:
             db.commit()
             return True
 
-    def _validate_target(self, user_id: int, account_id: int | None, account_label: str | None) -> None:
-        if account_label is not None and not account_label.strip():
-            raise MaxUserAuthError("Account label is required")
+    @staticmethod
+    def _normalize_label(label: str) -> str:
+        label = label.strip()
+        if not label or len(label) > 64 or "\x00" in label:
+            raise MaxUserAuthError("Account label must contain 1 to 64 characters")
+        return label
+
+    def rename(self, user_id: int, account_id: int, label: str) -> dict[str, object]:
+        label = self._normalize_label(label)
         with SessionLocal() as db:
-            if account_id is not None and db.scalar(select(MaxAccount.id).where(MaxAccount.id == account_id, MaxAccount.user_id == user_id)) is None:
+            account = db.scalar(select(MaxAccount).where(
+                MaxAccount.id == account_id, MaxAccount.user_id == user_id,
+            ).with_for_update())
+            if account is None:
                 raise MaxUserAuthError("MAX account was not found")
-            if account_id is None and account_label is not None and db.scalar(select(MaxAccount.id).where(MaxAccount.user_id == user_id, MaxAccount.label == account_label.strip())) is not None:
-                raise MaxUserAuthError("MAX account label is already in use")
+            account.label = label
+            try:
+                db.commit()
+            except IntegrityError as error:
+                raise self._account_conflict(error) from None
+            return self._account_result(account)
+
+    def _validate_target(self, user_id: int, account_id: int | None, account_label: str | None) -> None:
+        with SessionLocal() as db:
+            owned = select(MaxAccount).where(MaxAccount.user_id == user_id)
+            if account_id is not None:
+                target = db.scalar(owned.where(MaxAccount.id == account_id))
+                if target is None:
+                    raise MaxUserAuthError("MAX account was not found")
+                if account_label is not None and account_label != target.label:
+                    raise MaxUserAuthError("account_label does not match account_id")
+            elif account_label is None:
+                if db.scalar(owned.limit(1)) is not None:
+                    raise MaxUserAuthError("Specify a new account_label or an existing account_id to reconnect")
+            elif db.scalar(owned.where(MaxAccount.label == account_label)) is not None:
+                raise MaxUserAuthError(self._failure_message("label_in_use"), code="label_in_use")
 
     @staticmethod
-    def _cancel_active_flows(db, user_id: int, account_id: int | None, account_label: str | None) -> None:
-        query = select(MaxAuthFlow).where(MaxAuthFlow.user_id == user_id, MaxAuthFlow.expires_at > datetime.now(timezone.utc))
-        if account_id is not None:
-            query = query.where(MaxAuthFlow.account_id == account_id)
-        elif account_label is not None:
-            query = query.where(MaxAuthFlow.account_label == account_label.strip())
-        for flow in db.scalars(query):
-            flow.status = "cancelled"
-
-    def _expire_flow(self, flow_id: UUID) -> None:
-        with SessionLocal() as db:
-            flow = db.get(MaxAuthFlow, flow_id)
-            if flow is not None and flow.status == "qr_code_required":
-                flow.status = "expired"
-                db.commit()
+    def _cancel_active_flows(db, user_id: int, account_id: int | None, account_label: str | None) -> list[UUID]:
+        query = update(MaxAuthFlow).where(
+            MaxAuthFlow.user_id == user_id,
+            MaxAuthFlow.status == "qr_code_required",
+            MaxAuthFlow.account_id == account_id,
+        )
+        if account_id is None:
+            query = query.where(MaxAuthFlow.account_label == account_label)
+        return list(db.scalars(query.values(status="cancelled").returning(MaxAuthFlow.id)))
 
     @staticmethod
     def _account_result(account: MaxAccount) -> dict[str, object]:

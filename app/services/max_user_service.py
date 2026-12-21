@@ -10,6 +10,7 @@ from sqlalchemy import select
 from app.config.settings import Settings, get_settings
 from app.db.database import SessionLocal
 from app.db.models.max_user import MaxAccount, MaxAllowedChat, MaxChatMonitor, MaxSendRequest
+from app.db.repositories.max_user_repository import active_monitors, is_expired, record_session_result
 from app.services.max_session_crypto import MaxSessionCrypto
 from app.services.max_user_api import MaxChat, MaxClientHandle, MaxUserApi, MaxUserApiError
 
@@ -41,21 +42,20 @@ class MaxUserService:
     @asynccontextmanager
     async def _client(self, user_id: int, account_id: int | None = None) -> AsyncIterator[tuple[MaxAccount, MaxClientHandle]]:
         account = self._account(user_id, account_id)
-        handle = self._api.create_client(
-            self._crypto.decrypt(account.session_ciphertext or ""),
-            device_id=account.device_id,
-        )
+        original = self._crypto.decrypt(account.session_ciphertext)
+        handle = self._api.create_client(original, device_id=account.device_id)
         try:
             await self._api.connect(handle)
+            MaxUserApi.check_identity(handle.client, account.max_user_id)
             yield account, handle
+            blob = handle.read_session()
+            ciphertext = self._crypto.encrypt(blob) if blob and blob != original else None
+            record_session_result(account, ciphertext=ciphertext)
         except MaxUserApiError as error:
-            self._mark_error(user_id, account.id, str(error))
+            record_session_result(account, error=str(error))
             raise MaxUserServiceError(str(error)) from error
         finally:
-            session_blob = handle.read_session()
             await handle.close()
-            if session_blob:
-                self._save_session(user_id, account.id, session_blob)
 
     async def list_chats(self, user_id: int, account_id: int | None = None, query: str | None = None) -> list[dict[str, object]]:
         async with self._client(user_id, account_id) as (account, handle):
@@ -106,14 +106,17 @@ class MaxUserService:
 
     def list_allowed_chats(self, user_id: int, account_id: int | None = None) -> list[dict[str, object]]:
         with SessionLocal() as db:
-            query = select(MaxAllowedChat, MaxAccount).join(MaxAccount, MaxAccount.id == MaxAllowedChat.account_id).where(MaxAllowedChat.user_id == user_id)
+            query = select(MaxAllowedChat, MaxAccount).join(MaxAccount, MaxAccount.id == MaxAllowedChat.account_id).where(MaxAccount.user_id == user_id, MaxAllowedChat.user_id == user_id)
             if account_id is not None:
                 query = query.where(MaxAllowedChat.account_id == account_id)
             return [self._allowed_result(chat, account) for chat, account in db.execute(query.order_by(MaxAllowedChat.id))]
 
-    def remove_allowed_chat(self, user_id: int, allowed_chat_id: int) -> bool:
+    def remove_allowed_chat(self, user_id: int, allowed_chat_id: int, account_id: int | None = None) -> bool:
         with SessionLocal() as db:
-            chat = db.scalar(select(MaxAllowedChat).where(MaxAllowedChat.id == allowed_chat_id, MaxAllowedChat.user_id == user_id))
+            query = select(MaxAllowedChat).where(MaxAllowedChat.id == allowed_chat_id, MaxAllowedChat.user_id == user_id)
+            if account_id is not None:
+                query = query.where(MaxAllowedChat.account_id == account_id)
+            chat = db.scalar(query)
             if chat is None:
                 return False
             chat.is_enabled = False
@@ -132,7 +135,7 @@ class MaxUserService:
     async def get_new_messages(self, user_id: int, limit: int = 20, account_id: int | None = None) -> list[dict[str, object]]:
         limit = min(max(limit, 1), self._settings.max_max_messages_per_request)
         with SessionLocal() as db:
-            query = select(MaxChatMonitor, MaxAllowedChat, MaxAccount).join(MaxAllowedChat, MaxAllowedChat.id == MaxChatMonitor.allowed_chat_id).join(MaxAccount, MaxAccount.id == MaxChatMonitor.account_id).where(MaxChatMonitor.user_id == user_id, MaxChatMonitor.is_active.is_(True), MaxAllowedChat.is_enabled.is_(True))
+            query = active_monitors().where(MaxAccount.user_id == user_id)
             if account_id is not None:
                 query = query.where(MaxChatMonitor.account_id == account_id)
             monitors = list(db.execute(query))
@@ -144,9 +147,12 @@ class MaxUserService:
             result.extend(self._message_result(message, allowed, account) for message in new_messages)
             if new_messages:
                 with SessionLocal() as db:
-                    stored = db.get(MaxChatMonitor, monitor.id)
-                    if stored is not None:
-                        stored.last_read_message_id = max(message["id"] for message in new_messages)
+                    stored = db.scalar(active_monitors().where(
+                        MaxChatMonitor.id == monitor.id, MaxAccount.user_id == user_id, MaxAccount.id == account.id,
+                    ).with_for_update())
+                    newest = max(message["id"] for message in new_messages)
+                    if stored is not None and (stored.last_read_message_id is None or newest > stored.last_read_message_id):
+                        stored.last_read_message_id = newest
                         db.commit()
         return result
 
@@ -164,26 +170,41 @@ class MaxUserService:
             db.commit()
             return {"request_id": str(request.id), "status": "confirmation_required", "account_id": account.id, "account_label": account.label, "recipient": self._allowed_result(allowed, account), "text": text}
 
-    async def confirm_send(self, user_id: int, request_id: UUID) -> dict[str, object]:
+    @staticmethod
+    def _send_request(user_id: int, request_id: UUID, account_id: int | None):
+        query = select(MaxSendRequest).where(
+            MaxSendRequest.id == request_id, MaxSendRequest.user_id == user_id,
+        )
+        if account_id is not None:
+            query = query.where(MaxSendRequest.account_id == account_id)
+        return query
+
+    async def confirm_send(self, user_id: int, request_id: UUID, account_id: int | None = None) -> dict[str, object]:
         with SessionLocal() as db:
-            request = db.scalar(select(MaxSendRequest).where(MaxSendRequest.id == request_id, MaxSendRequest.user_id == user_id).with_for_update())
-            if request is None or request.status != "pending" or request.expires_at <= datetime.now(timezone.utc):
+            request = db.scalar(self._send_request(user_id, request_id, account_id).with_for_update())
+            if request is None or request.status != "pending" or is_expired(request.expires_at):
                 if request is not None and request.status == "pending":
                     request.status = "expired"
                     request.message_ciphertext = ""
                     db.commit()
                 raise MaxUserServiceError("Send request is invalid, expired, or already used")
-            text = self._crypto.decrypt(request.message_ciphertext).decode("utf-8")
             request.status = "sending"
             db.commit()
             account_id = request.account_id
             chat_id = request.max_chat_id
         try:
-            async with self._client(user_id, account_id) as (_, handle):
+            async with self._client(user_id, account_id) as (sender, handle):
+                # Revalidate after connecting, before exposing the draft to the client.
+                allowed, current = self._allowed_chat(user_id, request.allowed_chat_id, account_id)
+                if allowed.max_chat_id != chat_id or sender.session_ciphertext != current.session_ciphertext:
+                    raise MaxUserServiceError("MAX send request recipient or session has changed")
+                if is_expired(request.expires_at):
+                    raise MaxUserServiceError("MAX send request expired")
+                text = self._crypto.decrypt(request.message_ciphertext).decode("utf-8")
                 message_id = await self._api.send_message(handle.client, chat_id, text)
         except Exception as error:
             with SessionLocal() as db:
-                stored = db.get(MaxSendRequest, request_id)
+                stored = db.scalar(self._send_request(user_id, request_id, account_id))
                 if stored is not None:
                     stored.status = "failed"
                     stored.error = "MAX send failed"
@@ -193,7 +214,7 @@ class MaxUserService:
                 raise
             raise MaxUserServiceError("MAX message could not be sent") from error
         with SessionLocal() as db:
-            stored = db.get(MaxSendRequest, request_id)
+            stored = db.scalar(self._send_request(user_id, request_id, account_id))
             if stored is not None:
                 stored.status = "sent"
                 stored.max_message_id = message_id
@@ -201,9 +222,9 @@ class MaxUserService:
                 db.commit()
         return {"request_id": str(request_id), "status": "sent", "account_id": account_id, "max_chat_id": chat_id, "max_message_id": message_id}
 
-    def cancel_send(self, user_id: int, request_id: UUID) -> dict[str, object]:
+    def cancel_send(self, user_id: int, request_id: UUID, account_id: int | None = None) -> dict[str, object]:
         with SessionLocal() as db:
-            request = db.scalar(select(MaxSendRequest).where(MaxSendRequest.id == request_id, MaxSendRequest.user_id == user_id).with_for_update())
+            request = db.scalar(self._send_request(user_id, request_id, account_id).with_for_update())
             if request is None or request.status != "pending":
                 raise MaxUserServiceError("Send request is invalid, expired, or already used")
             request.status = "cancelled"
@@ -241,7 +262,7 @@ class MaxUserService:
 
     def _allowed_chat(self, user_id: int, allowed_chat_id: int, account_id: int | None = None) -> tuple[MaxAllowedChat, MaxAccount]:
         with SessionLocal() as db:
-            query = select(MaxAllowedChat, MaxAccount).join(MaxAccount, MaxAccount.id == MaxAllowedChat.account_id).where(MaxAllowedChat.id == allowed_chat_id, MaxAllowedChat.user_id == user_id, MaxAllowedChat.is_enabled.is_(True))
+            query = select(MaxAllowedChat, MaxAccount).join(MaxAccount, MaxAccount.id == MaxAllowedChat.account_id).where(MaxAccount.user_id == user_id, MaxAllowedChat.id == allowed_chat_id, MaxAllowedChat.user_id == user_id, MaxAllowedChat.is_enabled.is_(True))
             if account_id is not None:
                 query = query.where(MaxAllowedChat.account_id == account_id)
             row = db.execute(query).first()
@@ -283,25 +304,8 @@ class MaxUserService:
 
     @staticmethod
     def _message_result(message: dict[str, object], chat: MaxAllowedChat, account: MaxAccount) -> dict[str, object]:
-        return {"account_id": account.id, "account_label": account.label, "allowed_chat_id": chat.id, **message}
+        return {**message, "account_id": account.id, "account_label": account.label, "allowed_chat_id": chat.id}
 
     @staticmethod
     def _is_outgoing(message: dict[str, object], max_user_id: int | None) -> bool:
         return bool(message.get("out")) or (max_user_id is not None and message.get("sender_id") == max_user_id)
-
-    def _save_session(self, user_id: int, account_id: int, session_blob: bytes) -> None:
-        with SessionLocal() as db:
-            account = db.scalar(select(MaxAccount).where(MaxAccount.id == account_id, MaxAccount.user_id == user_id))
-            if account is not None:
-                account.session_ciphertext = self._crypto.encrypt(session_blob)
-                account.last_sync_at = datetime.now(timezone.utc)
-                account.last_error = None
-                db.commit()
-
-    @staticmethod
-    def _mark_error(user_id: int, account_id: int, error: str) -> None:
-        with SessionLocal() as db:
-            account = db.scalar(select(MaxAccount).where(MaxAccount.id == account_id, MaxAccount.user_id == user_id))
-            if account is not None:
-                account.last_error = error[:1000]
-                db.commit()

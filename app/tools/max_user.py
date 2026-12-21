@@ -16,7 +16,10 @@ def _user_id() -> int:
 
 @mcp.tool()
 async def max_connect(operation: str, flow_id: str | None = None, account_id: int | None = None, account_label: str | None = None) -> dict[str, object]:
-    """Start or continue staged personal MAX QR authorization."""
+    """Use qr_start to add a MAX account with a new account_label (optional only for the first).
+    To refresh an existing session, pass its account_id and scan with the same MAX identity.
+    Use qr_status or cancel with flow_id. For already_linked, check max_list_accounts.
+    """
     service = MaxUserAuthService()
     user_id = _user_id()
     try:
@@ -36,16 +39,28 @@ async def max_connect(operation: str, flow_id: str | None = None, account_id: in
 
 @mcp.tool()
 def max_status(account_id: int | None = None) -> dict[str, object]:
+    """Check a MAX account by account_id, or get an overview of all your accounts."""
     return MaxUserAuthService().status(_user_id(), account_id)
 
 
 @mcp.tool()
 def max_list_accounts() -> list[dict[str, object]]:
+    """List your MAX account IDs, labels, MAX identities and connection states. Use account_id to select one."""
     return MaxUserAuthService().list_accounts(_user_id())
 
 
 @mcp.tool()
+def max_rename_account(account_id: int, account_label: str) -> dict[str, object]:
+    """Rename your MAX account using a unique label of 1–64 characters. Sessions and chat IDs stay unchanged."""
+    try:
+        return MaxUserAuthService().rename(_user_id(), account_id, account_label)
+    except MaxUserAuthError as error:
+        raise RuntimeError(str(error)) from error
+
+
+@mcp.tool()
 def max_disconnect(account_id: int | None = None) -> dict[str, object]:
+    """Revoke the selected local MAX session. With multiple accounts, account_id is required."""
     service = MaxUserAuthService()
     user_id = _user_id()
     before = service.status(user_id, account_id)
@@ -55,48 +70,56 @@ def max_disconnect(account_id: int | None = None) -> dict[str, object]:
 
 @mcp.tool()
 async def max_list_chats(account_id: int | None = None, query: str | None = None) -> list[dict[str, object]]:
+    """Search chats of one MAX account. With multiple accounts, provide account_id."""
     return await MaxUserService().list_chats(_user_id(), account_id, query)
 
 
 @mcp.tool()
 async def max_add_allowed_chat(max_chat_id: int, account_id: int | None = None) -> dict[str, object]:
+    """Allow a max_chat_id on one MAX account. With multiple accounts, provide account_id. Keep the returned allowed_chat_id."""
     return await MaxUserService().add_allowed_chat(_user_id(), max_chat_id, account_id)
 
 
 @mcp.tool()
 def max_list_allowed_chats(account_id: int | None = None) -> list[dict[str, object]]:
+    """List allowed chats across your MAX accounts, including disabled entries, or filter by account_id."""
     return MaxUserService().list_allowed_chats(_user_id(), account_id)
 
 
 @mcp.tool()
-def max_remove_allowed_chat(allowed_chat_id: int) -> dict[str, object]:
-    removed = MaxUserService().remove_allowed_chat(_user_id(), allowed_chat_id)
+def max_remove_allowed_chat(allowed_chat_id: int, account_id: int | None = None) -> dict[str, object]:
+    """Disable an allowed_chat_id. If supplied, account_id must match its owner account."""
+    removed = MaxUserService().remove_allowed_chat(_user_id(), allowed_chat_id, account_id)
     return {"allowed_chat_id": allowed_chat_id, "status": "removed" if removed else "not_found"}
 
 
 @mcp.tool()
 def max_send_message(allowed_chat_id: int, text: str, account_id: int | None = None) -> dict[str, object]:
+    """Prepare a draft for an allowed MAX chat. Check account_id, recipient and text with the user before confirming. This does not send."""
     return MaxUserService().create_send_request(_user_id(), allowed_chat_id, text, account_id)
 
 
 @mcp.tool()
-async def max_confirm_send(request_id: str) -> dict[str, object]:
+async def max_confirm_send(request_id: str, account_id: int | None = None) -> dict[str, object]:
+    """Send a pending MAX draft once, only after explicit user approval. The optional account_id must match the draft."""
     try:
-        return await MaxUserService().confirm_send(_user_id(), UUID(request_id))
+        return await MaxUserService().confirm_send(_user_id(), UUID(request_id), account_id)
     except (ValueError, MaxUserServiceError) as error:
         raise RuntimeError(str(error)) from error
 
 
 @mcp.tool()
-def max_cancel_send(request_id: str) -> dict[str, object]:
+def max_cancel_send(request_id: str, account_id: int | None = None) -> dict[str, object]:
+    """Cancel a pending MAX draft without sending. The optional account_id must match the draft."""
     try:
-        return MaxUserService().cancel_send(_user_id(), UUID(request_id))
+        return MaxUserService().cancel_send(_user_id(), UUID(request_id), account_id)
     except (ValueError, MaxUserServiceError) as error:
         raise RuntimeError(str(error)) from error
 
 
 @mcp.tool()
 async def max_get_messages(allowed_chat_id: int, limit: int = 20, after_message_id: int | None = None, account_id: int | None = None) -> list[dict[str, object]]:
+    """Read history for one allowed_chat_id. If supplied, account_id must match the chat."""
     try:
         return await MaxUserService().get_messages(_user_id(), allowed_chat_id, limit, after_message_id, account_id)
     except MaxUserServiceError as error:
@@ -105,6 +128,7 @@ async def max_get_messages(allowed_chat_id: int, limit: int = 20, after_message_
 
 @mcp.tool()
 async def max_get_new_messages(limit: int = 20, account_id: int | None = None) -> list[dict[str, object]]:
+    """Read new incoming messages and advance read cursors for all monitored MAX accounts, or only account_id."""
     try:
         return await MaxUserService().get_new_messages(_user_id(), limit, account_id)
     except MaxUserServiceError as error:
@@ -113,6 +137,7 @@ async def max_get_new_messages(limit: int = 20, account_id: int | None = None) -
 
 @mcp.tool()
 def max_start_monitoring(allowed_chat_id: int, kind: str = "new_messages", anchor_message_id: int | None = None, account_id: int | None = None) -> dict[str, object]:
+    """Monitor an allowed MAX chat for incoming messages. If supplied, account_id must match the chat."""
     try:
         return MaxUserService().start_monitoring(_user_id(), allowed_chat_id, kind, anchor_message_id, account_id)
     except MaxUserServiceError as error:
@@ -121,5 +146,6 @@ def max_start_monitoring(allowed_chat_id: int, kind: str = "new_messages", ancho
 
 @mcp.tool()
 def max_stop_monitoring(allowed_chat_id: int, account_id: int | None = None) -> dict[str, object]:
+    """Stop monitoring one allowed MAX chat. If supplied, account_id must match the chat."""
     stopped = MaxUserService().stop_monitoring(_user_id(), allowed_chat_id, account_id)
     return {"allowed_chat_id": allowed_chat_id, "account_id": account_id, "status": "stopped" if stopped else "not_found"}

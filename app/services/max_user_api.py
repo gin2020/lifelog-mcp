@@ -340,6 +340,12 @@ class MaxUserApi:
         return MaxUserApi.numeric(contact.get("id")) or MaxUserApi.numeric(raw.get("id"))
 
     @staticmethod
+    def check_identity(client: Any, expected_id: int | None) -> None:
+        actual_id = MaxUserApi.own_user_id(client)
+        if actual_id is not None and actual_id != expected_id:
+            raise MaxUserApiError("MAX session belongs to a different account")
+
+    @staticmethod
     def _participant_ids(raw: dict[str, Any]) -> list[int]:
         participants = raw.get("participants") or {}
         values = participants.keys() if isinstance(participants, dict) else participants

@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 from uuid import UUID
 
+import pytest
 from cryptography.fernet import Fernet
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -11,9 +12,10 @@ from sqlalchemy import select
 from app.config.settings import Settings
 from app.db.database import SessionLocal
 from app.db.models.max_user import MaxAccount, MaxAuthFlow
+from app.db.models.user import User
 from app.services.max_session_crypto import MaxSessionCrypto
 from app.services.max_user_api import MaxUserApiError
-from app.services.max_user_auth import MaxUserAuthService, max_qr_runtime
+from app.services.max_user_auth import MaxUserAuthError, MaxUserAuthService, max_qr_runtime
 
 
 def settings(ttl: int = 600) -> Settings:
@@ -192,5 +194,132 @@ def test_expiration_and_repeated_start_cleanup_old_runtime():
         assert second_status["status"] == "expired"
         await asyncio.sleep(0.05)
         assert api.handles[1].close_count == 1
+
+    asyncio.run(scenario())
+
+
+async def complete_qr(service, api, result, identity, blob):
+    flow_id = UUID(result["flow_id"])
+    handle = api.handles[-1]
+    handle.client.me.contact.id = identity
+    handle.read_session = lambda: blob
+    task = max_qr_runtime.current(1, flow_id).task
+    api.release.set()
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=2)
+    assert handle.close_count == 1
+    return await service.qr_status(1, flow_id)
+
+
+def test_second_qr_preserves_first_session_and_rejects_implicit_overwrite():
+    async def scenario():
+        config = settings()
+        crypto = MaxSessionCrypto(config)
+        api = FakeApi()
+        auth = MaxUserAuthService(config, api)
+        first = await complete_qr(auth, api, await auth.qr_start(1), 42, b"private-session")
+        assert first["account_label"] == "legacy"
+        with SessionLocal() as db:
+            original = db.get(MaxAccount, first["account_id"]).session_ciphertext
+
+        with pytest.raises(MaxUserAuthError, match="account_label"):
+            await auth.qr_start(1)
+        with pytest.raises(MaxUserAuthError, match="already in use"):
+            await auth.qr_start(1, account_label=" legacy ")
+        assert len(api.handles) == 1
+
+        api.release.clear()
+        second = await complete_qr(auth, api, await auth.qr_start(1, account_label=" work "), 84, b"work-session")
+        assert second["account_label"] == "work"
+        assert second["account_id"] != first["account_id"]
+        assert auth.status(1)["status"] == "multiple"
+        assert (await auth.qr_status(1, UUID(first["flow_id"])))["status"] == "connected"
+        with SessionLocal() as db:
+            saved = db.get(MaxAccount, first["account_id"])
+            assert saved.session_ciphertext == original
+            assert saved.max_user_id == 42
+            assert crypto.decrypt(original) == b"private-session"
+            assert crypto.decrypt(db.get(MaxAccount, second["account_id"]).session_ciphertext) == b"work-session"
+
+    asyncio.run(scenario())
+
+
+def test_duplicate_identity_wrong_reconnect_and_label_race_keep_original():
+    async def scenario():
+        config = settings()
+        api = FakeApi()
+        auth = MaxUserAuthService(config, api)
+        first = await complete_qr(auth, api, await auth.qr_start(1), 42, b"original")
+        account_id = first["account_id"]
+        with SessionLocal() as db:
+            original = db.get(MaxAccount, account_id).session_ciphertext
+
+        for target, identity, code in [
+            ({"account_label": "new"}, 42, "already_linked"),
+            ({"account_id": account_id}, 84, "identity_changed"),
+            ({"account_label": "taken"}, 84, "label_in_use"),
+        ]:
+            api.release.clear()
+            pending = await auth.qr_start(1, **target)
+            if code == "label_in_use":
+                auth.rename(1, account_id, "taken")
+            failed = await complete_qr(auth, api, pending, identity, b"wrong")
+            assert failed["status"] == "failed"
+            assert failed["error_code"] == code
+            assert len(auth.list_accounts(1)) == 1
+            with SessionLocal() as db:
+                saved = db.get(MaxAccount, account_id)
+                assert saved.max_user_id == 42 and saved.session_ciphertext == original
+
+        api.release.clear()
+        renewed = await complete_qr(auth, api, await auth.qr_start(1, account_id), 42, b"renewed")
+        assert renewed["account_id"] == account_id and renewed["account_label"] == "taken"
+        with SessionLocal() as db:
+            assert MaxSessionCrypto(config).decrypt(db.get(MaxAccount, account_id).session_ciphertext) == b"renewed"
+
+    asyncio.run(scenario())
+
+
+def test_parallel_qr_flows_only_replace_the_same_target():
+    async def scenario():
+        config = settings()
+        api1, api2 = FakeApi(), FakeApi()
+        auth1, auth2 = MaxUserAuthService(config, api1), MaxUserAuthService(config, api2)
+        old = await auth1.qr_start(1, account_label="home")
+        work = await auth2.qr_start(1, account_label="work")
+        home = await auth1.qr_start(1, account_label=" home ")
+        assert (await auth1.qr_status(1, UUID(old["flow_id"])))["status"] == "cancelled"
+        assert (await auth2.qr_status(1, UUID(work["flow_id"])))["status"] == "pending"
+        assert not await auth1.cancel(2, UUID(home["flow_id"]))
+        results = await asyncio.gather(
+            complete_qr(auth1, api1, home, 42, b"home"),
+            complete_qr(auth2, api2, work, 84, b"work"),
+        )
+        assert {result["account_label"] for result in results} == {"home", "work"}
+
+    asyncio.run(scenario())
+
+
+def test_identity_already_linked_by_another_user_does_not_reveal_their_account():
+    async def scenario():
+        config = settings()
+        api = FakeApi()
+        auth = MaxUserAuthService(config, api)
+        with SessionLocal() as db:
+            owner = User()
+            db.add(owner)
+            db.flush()
+            original = MaxSessionCrypto(config).encrypt(b"other-session")
+            foreign = MaxAccount(user_id=owner.id, label="hidden", max_user_id=42,
+                                 status="active", session_ciphertext=original)
+            db.add(foreign)
+            db.commit()
+        with pytest.raises(MaxUserAuthError, match="not found"):
+            await auth.qr_start(1, account_id=foreign.id)
+        result = await complete_qr(auth, api, await auth.qr_start(1), 42, b"duplicate")
+        assert result["error_code"] == "already_linked"
+        assert "hidden" not in str(result) and "account_id" not in result
+        assert auth.list_accounts(1) == []
+        with SessionLocal() as db:
+            assert db.get(MaxAccount, foreign.id).session_ciphertext == original
 
     asyncio.run(scenario())

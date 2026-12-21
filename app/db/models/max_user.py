@@ -22,7 +22,7 @@ class MaxAccount(Base):
     id: Mapped[int] = mapped_column(PrimaryKeyInteger, Identity(), primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     label: Mapped[str] = mapped_column(String(64), nullable=False, server_default=text("'legacy'"))
-    max_user_id: Mapped[int | None] = mapped_column(BigInteger, unique=True)
+    max_user_id: Mapped[int | None] = mapped_column(BigInteger)
     device_id: Mapped[str | None] = mapped_column(String(128))
     phone: Mapped[str | None] = mapped_column(String(32))
     display_name: Mapped[str | None] = mapped_column(String(512))

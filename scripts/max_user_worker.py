@@ -1,4 +1,4 @@
-"""Run the allowlisted MAX User API polling worker."""
+"""Run the MAX User API WebSocket worker for monitored accounts."""
 
 import asyncio
 import logging

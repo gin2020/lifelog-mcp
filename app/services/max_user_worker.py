@@ -1,24 +1,32 @@
-"""Polling worker for bounded, allowlisted MAX personal chats."""
+"""Realtime and polling workers for allowlisted MAX personal chats."""
 
+import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
-import asyncio
-
-from sqlalchemy import select
 
 from app.config.settings import Settings, get_settings
 from app.db.database import SessionLocal
 from app.db.models.max_user import MaxAccount, MaxAllowedChat, MaxChatMonitor
 from app.db.models.notification import NotificationOutbox
+from app.db.repositories.max_user_repository import active_monitors, record_session_result
 from app.services.max_session_crypto import MaxSessionCrypto
-from app.services.max_user_api import MaxUserApi, MaxUserApiError
+from app.services.max_user_api import MaxClientHandle, MaxUserApi
+from app.services.max_user_service import MaxUserService, MaxUserServiceError
 
 
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class _LiveClient:
+    account: MaxAccount
+    handle: MaxClientHandle
+    task: asyncio.Task
+
+
 class MaxUserWorker:
-    """Process one fairly scheduled MAX monitor per call."""
+    """Keep one WebSocket per monitored account, or poll one monitor on demand."""
 
     def __init__(self, settings: Settings | None = None, api: MaxUserApi | None = None) -> None:
         self._settings = settings or get_settings()
@@ -28,212 +36,154 @@ class MaxUserWorker:
     async def run_once(self) -> bool:
         with SessionLocal() as db:
             row = db.execute(
-                select(MaxAccount, MaxChatMonitor, MaxAllowedChat)
-                .join(MaxChatMonitor, MaxChatMonitor.account_id == MaxAccount.id)
-                .join(MaxAllowedChat, MaxAllowedChat.id == MaxChatMonitor.allowed_chat_id)
-                .where(
-                    MaxAccount.status == "active",
-                    MaxAccount.session_ciphertext.is_not(None),
-                    MaxChatMonitor.is_active.is_(True),
-                    MaxAllowedChat.is_enabled.is_(True),
-                )
-                .order_by(MaxChatMonitor.updated_at, MaxChatMonitor.id)
-                .with_for_update(skip_locked=True)
-                .limit(1)
+                active_monitors().order_by(MaxChatMonitor.updated_at, MaxChatMonitor.id)
+                .with_for_update(skip_locked=True).limit(1)
             ).first()
             if row is None:
                 return False
-            account, monitor, chat = row
-            session_ciphertext = account.session_ciphertext
-            user_id = account.user_id
-            account_id = account.id
-            account_label = account.label
-            device_id = account.device_id
-            max_user_id = account.max_user_id
-            monitor_id = monitor.id
-            chat_id = chat.max_chat_id
-            display_name = chat.display_name or f"MAX chat {chat_id}"
-            watermark = max((value for value in (monitor.anchor_message_id, monitor.last_notified_message_id) if value is not None), default=None)
+            monitor, chat, account = row
+            watermark = self._watermark(monitor)
             monitor.updated_at = datetime.now(timezone.utc)
             db.commit()
 
-        handle = None
+        service = MaxUserService(self._settings, self._api)
         try:
-            handle = self._api.create_client(self._crypto.decrypt(session_ciphertext), device_id=device_id)
-            await self._api.connect(handle)
-            messages = await self._api.get_history(handle.client, chat_id, self._settings.max_max_messages_per_request)
-            incoming = [message for message in messages if not self._is_outgoing(message, max_user_id) and isinstance(message.get("id"), int) and (watermark is None or message["id"] > watermark)]
-            if incoming:
-                self._advance_monitor(user_id, monitor_id, max(message["id"] for message in incoming), len(incoming), display_name, account_id, account_label)
-            self._mark_sync(user_id, account_id)
-            return True
-        except MaxUserApiError as error:
-            self._mark_account_error(user_id, account_id, str(error))
-            logger.warning("MAX User API monitor failed: user_id=%s monitor_id=%s", user_id, monitor_id)
-            return True
+            async with service._client(account.user_id, account.id) as (_, handle):
+                messages = await self._api.get_history(
+                    handle.client, chat.max_chat_id, self._settings.max_max_messages_per_request,
+                )
+                incoming = [
+                    message["id"] for message in messages
+                    if not service._is_outgoing(message, account.max_user_id)
+                    and isinstance(message.get("id"), int)
+                    and (watermark is None or message["id"] > watermark)
+                ]
+                if incoming:
+                    self._advance_monitor(account, chat.max_chat_id, max(incoming), len(incoming))
+        except MaxUserServiceError:
+            logger.warning("MAX User API monitor failed: account_id=%s monitor_id=%s", account.id, monitor.id)
         except Exception:
-            self._mark_account_error(user_id, account_id, "Unexpected MAX User API worker error")
-            logger.exception("MAX User API monitor failed unexpectedly: user_id=%s monitor_id=%s", user_id, monitor_id)
-            return True
-        finally:
-            if handle is not None:
-                session_blob = handle.read_session()
-                await handle.close()
-                if session_blob:
-                    self._save_session(user_id, account_id, session_blob)
+            record_session_result(account, error="Unexpected MAX User API worker error")
+            logger.exception("MAX monitor failed unexpectedly: account_id=%s monitor_id=%s", account.id, monitor.id)
+        return True
 
     async def run_forever(self, stop_event: asyncio.Event, refresh_seconds: float = 10.0) -> None:
-        """Keep one WebSocket client per monitored account and consume realtime events."""
-        live: dict[int, tuple[object, object, int, int]] = {}
+        live: dict[int, _LiveClient] = {}
         try:
             while not stop_event.is_set():
                 accounts = self._monitored_accounts()
-                for account_id, user_id, session_ciphertext, device_id in accounts:
+                for account_id, client in list(live.items()):
+                    current = accounts.get(account_id)
+                    if current is None or current.session_ciphertext != client.account.session_ciphertext:
+                        await self._stop_client(live.pop(account_id))
+                        continue
+                    try:
+                        if client.task.done():
+                            client.task.result()
+                        self._sync_session(client)
+                        if not client.task.done():
+                            continue
+                    except (Exception, asyncio.CancelledError):
+                        record_session_result(client.account, error="MAX realtime client stopped")
+                        logger.warning("MAX realtime client stopped: account_id=%s", account_id)
+                    await self._stop_client(live.pop(account_id))
+                    # Retry on the next refresh, with a fresh session snapshot.
+                    del accounts[account_id]
+
+                for account_id, account in accounts.items():
                     if account_id in live:
                         continue
                     try:
-                        handle = self._api.create_client(self._crypto.decrypt(session_ciphertext), device_id=device_id)
-
-                        @handle.client.on_message()
-                        async def _on_message(message, _client, *, _account_id=account_id, _user_id=user_id):
-                            await self._handle_realtime_message(_user_id, _account_id, message)
-
-                        task = asyncio.create_task(self._api.start(handle), name=f"max-ws-{account_id}")
-                        live[account_id] = (handle, task, user_id, account_id)
+                        live[account_id] = await self._start_client(account)
                     except Exception:
-                        self._mark_account_error(user_id, account_id, "MAX realtime client could not be started")
+                        record_session_result(account, error="MAX realtime client could not be started")
                         logger.exception("MAX realtime client startup failed: account_id=%s", account_id)
-
-                for account_id, (handle, task, user_id, _) in list(live.items()):
-                    if task.done():
-                        try:
-                            task.result()
-                        except asyncio.CancelledError:
-                            pass
-                        except Exception as error:
-                            self._mark_account_error(user_id, account_id, str(error))
-                            logger.warning("MAX realtime client stopped: account_id=%s", account_id)
-                        session_blob = handle.read_session()
-                        await handle.close()
-                        if session_blob:
-                            self._save_session(user_id, account_id, session_blob)
-                        del live[account_id]
-                    else:
-                        session_blob = handle.read_session()
-                        if session_blob:
-                            self._save_session(user_id, account_id, session_blob)
 
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=refresh_seconds)
                 except asyncio.TimeoutError:
                     pass
         finally:
-            for handle, task, user_id, account_id in live.values():
-                if not task.done():
-                    task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                except Exception:
-                    self._mark_account_error(user_id, account_id, "MAX realtime client stopped")
-                await handle.close()
+            for client in live.values():
+                await self._stop_client(client)
 
-    async def _handle_realtime_message(self, user_id: int, account_id: int, message: object) -> None:
-        normalized = self._api.message_from_object(message)
-        chat_id = normalized.get("chat_id")
-        message_id = normalized.get("id")
-        with SessionLocal() as db:
-            max_user_id = db.scalar(select(MaxAccount.max_user_id).where(MaxAccount.user_id == user_id, MaxAccount.id == account_id))
-        if self._is_outgoing(normalized, max_user_id) or not isinstance(chat_id, int) or not isinstance(message_id, int):
-            return
-        with SessionLocal() as db:
-            rows = list(db.execute(
-                select(MaxChatMonitor, MaxAllowedChat)
-                .join(MaxAllowedChat, MaxAllowedChat.id == MaxChatMonitor.allowed_chat_id)
-                .where(
-                    MaxChatMonitor.user_id == user_id,
-                    MaxChatMonitor.account_id == account_id,
-                    MaxChatMonitor.is_active.is_(True),
-                    MaxAllowedChat.is_enabled.is_(True),
-                    MaxAllowedChat.max_chat_id == chat_id,
-                )
-            ))
-        for monitor, chat in rows:
-            self._advance_monitor(user_id, monitor.id, message_id, 1, chat.display_name or f"MAX chat {chat_id}", account_id, self._account_label(account_id))
+    async def _start_client(self, account: MaxAccount) -> _LiveClient:
+        handle = self._api.create_client(self._crypto.decrypt(account.session_ciphertext), device_id=account.device_id)
+        try:
+            @handle.client.on_message()
+            async def _on_message(message, _client):
+                MaxUserApi.check_identity(handle.client, account.max_user_id)
+                normalized = self._api.message_from_object(message)
+                chat_id = normalized.get("chat_id")
+                message_id = normalized.get("id")
+                if not isinstance(chat_id, int) or not isinstance(message_id, int):
+                    return
+                if not MaxUserService._is_outgoing(normalized, account.max_user_id):
+                    self._advance_monitor(account, chat_id, message_id, 1)
+
+            task = asyncio.create_task(self._api.start(handle), name=f"max-ws-{account.id}")
+            return _LiveClient(account, handle, task)
+        except Exception:
+            await handle.close()
+            raise
+
+    def _sync_session(self, client: _LiveClient) -> None:
+        MaxUserApi.check_identity(client.handle.client, client.account.max_user_id)
+        blob = client.handle.read_session()
+        if blob and blob != self._crypto.decrypt(client.account.session_ciphertext):
+            record_session_result(client.account, ciphertext=self._crypto.encrypt(blob))
 
     @staticmethod
-    def _is_outgoing(message: dict[str, object], max_user_id: int | None) -> bool:
-        return bool(message.get("out")) or (max_user_id is not None and message.get("sender_id") == max_user_id)
+    async def _stop_client(client: _LiveClient) -> None:
+        client.task.cancel()
+        await asyncio.gather(client.task, return_exceptions=True)
+        try:
+            await client.handle.close()
+        except Exception:
+            logger.warning("MAX realtime client cleanup failed: account_id=%s", client.account.id)
 
     @staticmethod
-    def _monitored_accounts() -> list[tuple[int, int, str, str | None]]:
+    def _monitored_accounts() -> dict[int, MaxAccount]:
         with SessionLocal() as db:
-            rows = db.execute(
-                select(MaxAccount.id, MaxAccount.user_id, MaxAccount.session_ciphertext, MaxAccount.device_id)
-                .join(MaxChatMonitor, MaxChatMonitor.account_id == MaxAccount.id)
-                .join(MaxAllowedChat, MaxAllowedChat.id == MaxChatMonitor.allowed_chat_id)
-                .where(MaxAccount.status == "active", MaxAccount.session_ciphertext.is_not(None), MaxChatMonitor.is_active.is_(True), MaxAllowedChat.is_enabled.is_(True))
-                .distinct()
-            )
-            return [(account_id, user_id, session, device_id) for account_id, user_id, session, device_id in rows if isinstance(session, str)]
+            query = active_monitors().with_only_columns(MaxAccount).distinct()
+            return {account.id: account for account in db.scalars(query)}
 
     @staticmethod
-    def _account_label(account_id: int) -> str:
-        with SessionLocal() as db:
-            label = db.scalar(select(MaxAccount.label).where(MaxAccount.id == account_id))
-            return label or "legacy"
+    def _watermark(monitor: MaxChatMonitor) -> int | None:
+        return max((value for value in (monitor.anchor_message_id, monitor.last_notified_message_id)
+                    if value is not None), default=None)
 
-    @staticmethod
-    def _advance_monitor(user_id: int, monitor_id: int, message_id: int, message_count: int, display_name: str, account_id: int, account_label: str) -> bool:
+    @classmethod
+    def _advance_monitor(cls, account: MaxAccount, chat_id: int, message_id: int, message_count: int) -> None:
         with SessionLocal() as db:
-            monitor = db.scalar(select(MaxChatMonitor).where(MaxChatMonitor.id == monitor_id, MaxChatMonitor.user_id == user_id, MaxChatMonitor.is_active.is_(True)).with_for_update())
-            if monitor is None:
-                return False
-            current = max((value for value in (monitor.anchor_message_id, monitor.last_notified_message_id) if value is not None), default=None)
+            row = db.execute(active_monitors().where(
+                MaxAccount.id == account.id,
+                MaxAccount.user_id == account.user_id,
+                MaxAccount.session_ciphertext == account.session_ciphertext,
+                MaxAllowedChat.max_chat_id == chat_id,
+            ).with_for_update()).first()
+            if row is None:
+                return
+            monitor, chat, current_account = row
+            current = cls._watermark(monitor)
             if current is not None and message_id <= current:
-                return False
+                return
             monitor.last_notified_message_id = message_id
             monitor.updated_at = datetime.now(timezone.utc)
             db.add(NotificationOutbox(
                 aggregate_type="max_chat_monitor",
-                aggregate_id=monitor_id,
+                aggregate_id=monitor.id,
                 event_type="max.new_messages",
-                user_id=user_id,
+                user_id=account.user_id,
                 payload={
                     "aggregate_type": "max_chat_monitor",
-                    "aggregate_id": monitor_id,
+                    "aggregate_id": monitor.id,
                     "event_type": "max.new_messages",
                     "message_count": message_count,
                     "last_message_id": message_id,
-                    "display_name": display_name,
-                    "account_id": account_id,
-                    "account_label": account_label,
+                    "display_name": chat.display_name or f"MAX chat {chat_id}",
+                    "account_id": account.id,
+                    "account_label": current_account.label,
                 },
             ))
             db.commit()
-            return True
-
-    @staticmethod
-    def _mark_sync(user_id: int, account_id: int) -> None:
-        with SessionLocal() as db:
-            account = db.scalar(select(MaxAccount).where(MaxAccount.user_id == user_id, MaxAccount.id == account_id))
-            if account is not None:
-                account.last_sync_at = datetime.now(timezone.utc)
-                account.last_error = None
-                db.commit()
-
-    @staticmethod
-    def _mark_account_error(user_id: int, account_id: int, error: str) -> None:
-        with SessionLocal() as db:
-            account = db.scalar(select(MaxAccount).where(MaxAccount.user_id == user_id, MaxAccount.id == account_id))
-            if account is not None:
-                account.last_error = error[:1000]
-                db.commit()
-
-    def _save_session(self, user_id: int, account_id: int, session_blob: bytes) -> None:
-        with SessionLocal() as db:
-            account = db.scalar(select(MaxAccount).where(MaxAccount.user_id == user_id, MaxAccount.id == account_id))
-            if account is not None:
-                account.session_ciphertext = self._crypto.encrypt(session_blob)
-                db.commit()

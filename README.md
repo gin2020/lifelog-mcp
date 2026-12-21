@@ -464,9 +464,9 @@ Monitoring is controlled with:
 
 `telegram_connect` supports staged phone/code authorization and official QR login. QR login keeps the live Telethon QR runtime in process memory; reusable QR tokens are not persisted in PostgreSQL. The authorized MTProto session is encrypted before it is stored.
 
-### Current boundary
+### Multiple accounts
 
-The current implementation associates one active Telegram personal account with each LifeLog user. Multi-account support is a future extension.
+Use `telegram_list_accounts` to find your account IDs and `telegram_rename_account` to change a label. Select the sending account by `account_id`.
 
 
 # 7. Telegram Notifications
@@ -548,6 +548,8 @@ Telegram MTProto
 ```text
 telegram_connect
 telegram_status
+telegram_list_accounts
+telegram_rename_account
 telegram_disconnect
 telegram_search_contacts
 telegram_add_allowed_contact
@@ -566,10 +568,44 @@ telegram_stop_monitoring
 
 ### Текущие границы
 
-Сейчас модель Telegram-аккаунта — **один подключённый Telegram-аккаунт на одного LifeLog user**. Поддержка нескольких личных Telegram-аккаунтов на одного пользователя оставлена как будущее расширение. Каналы Telegram и связанные discussion-чаты возможны через MTProto, но текущая allowlist-логика ориентирована прежде всего на диалоги.
+Один пользователь LifeLog может подключить несколько личных аккаунтов Telegram. У каждого аккаунта своя метка и свой список разрешённых диалогов.
 
 ---
 
+## Личные аккаунты MAX Messenger
+
+LifeLog подключает личные аккаунты через неофициальный клиент PyMax и QR-код. Для каждого аккаунта в PostgreSQL хранится отдельная зашифрованная сессия. Сохраните действующий ключ `MAX_SESSION_ENCRYPTION_KEY`. Для добавления второго аккаунта смена ключа, повторный вход в первый аккаунт и новая миграция не нужны.
+
+### Подключение и переименование
+
+1. Вызовите `max_list_accounts()`. В ответе `account_id` — постоянный идентификатор в LifeLog, `max_user_id` — идентификатор пользователя в MAX, `account_label` — ваша метка.
+2. Для нового аккаунта вызовите `max_connect(operation="qr_start", account_label="Работа")`. Только при первом подключении можно опустить метку. Тогда аккаунт получит имя `legacy`.
+3. Отсканируйте QR-код нужным аккаунтом MAX. Для проверки вызовите `max_connect(operation="qr_status", flow_id="…")` с полученным `flow_id`. При успехе сохраните `account_id`. Для отмены используйте `operation="cancel"` с тем же `flow_id`. QR для разных меток могут действовать одновременно.
+4. Проверьте подключение через `max_status(account_id=2)`. Без параметров инструмент показывает общий статус. В примерах замените `2` на полученный ID.
+5. Переименуйте аккаунт через `max_rename_account(account_id=2, account_label="Офис")`. Метка должна быть уникальна у текущего пользователя и содержать от 1 до 64 символов после удаления пробелов по краям. ID, сессия, чаты, мониторинг и черновики сохраняются.
+
+Для повторного входа вызовите `max_connect(operation="qr_start", account_id=2)` и отсканируйте код тем же аккаунтом MAX. Один `max_user_id` может быть привязан только один раз. При ошибках исходные сессии сохраняются.
+
+| Код | Что делать |
+| --- | --- |
+| `already_linked` | Аккаунт уже привязан. Проверьте `max_list_accounts()` и для повторного входа выберите свой существующий ID. |
+| `identity_changed` | Сканирование выполнено другим аккаунтом. Выберите правильный аккаунт в MAX или начните добавление с новой меткой. |
+| `label_in_use` | Выберите свободную метку. |
+
+### Чаты, история и отправка
+
+- При нескольких аккаунтах указывайте `account_id` для `max_list_chats`, `max_add_allowed_chat` и `max_disconnect`. Отключение удаляет локальную сессию выбранного аккаунта.
+- Сохраните `allowed_chat_id`, который вернул `max_add_allowed_chat(max_chat_id=…, account_id=2)`. Даже если `max_chat_id` совпадает у двух аккаунтов, разрешения у них разные. `max_list_allowed_chats` показывает их по всем аккаунтам или по выбранному `account_id`.
+- Для `max_get_messages`, `max_remove_allowed_chat`, `max_start_monitoring` и `max_stop_monitoring` достаточно `allowed_chat_id`. Если передан и `account_id`, он должен совпадать с аккаунтом чата.
+- `max_send_message(allowed_chat_id=…, text="…", account_id=2)` создаёт зашифрованный черновик. Покажите пользователю аккаунт, адресата и текст. Только после явного согласия вызовите `max_confirm_send(request_id="…", account_id=2)`. Для отмены используйте `max_cancel_send`. Оба инструмента принимают и один `request_id`. Изменить отправителя при подтверждении нельзя. Повторное использование, истечение срока или отключение чата блокируют отправку.
+
+### Фоновый мониторинг
+
+Запустите один процесс `python -m scripts.max_user_worker` с `MAX_USER_WORKER_ENABLED=true`. Он поддерживает отдельное WebSocket-соединение для каждого активного аккаунта с разрешёнными отслеживаемыми чатами. Интервал сверки задаёт `MAX_USER_WORKER_POLL_INTERVAL_SECONDS`. Уведомления содержат метку аккаунта и название чата без текста сообщения.
+
+`max_get_new_messages(account_id=2)` сдвигает позицию чтения только для выбранного аккаунта. Без фильтра инструмент читает новые входящие по всем активным мониторам пользователя. Позиции чтения и уведомлений независимы.
+
+---
 
 # 7. Notification Dispatcher
 
@@ -713,7 +749,7 @@ MCP, authentication, OAuth и HTTP routes.
 
 # Миграции
 
-Для схемы PostgreSQL используется **Alembic**.
+Для схемы PostgreSQL используется **Alembic**. При развёртывании с нуля миграция `71a6d7a9b8f8` требует числовой Telegram ID владельца. Задайте его в окружении и выполните `alembic -x default_user_telegram_id="$DEFAULT_USER_TELEGRAM_ID" upgrade head`.
 
 История схемы включает:
 
@@ -722,7 +758,8 @@ MCP, authentication, OAuth и HTTP routes.
 3. расширение финансовых категорий;
 4. multi-user ownership;
 5. OAuth storage;
-6. Notification Outbox.
+6. Notification Outbox,
+7. личные аккаунты Telegram и MAX (миграция MAX `c0d1e2f3a4b5`).
 
 Применение:
 
@@ -909,7 +946,9 @@ curl \\
 - финансовых запросов;
 - \`remember\`;
 - ошибок \`remember\`;
-- изоляции данных между пользователями.
+- изоляции данных между пользователями и аккаунтами MAX.
+
+Тесты MAX с подменой сетевых вызовов можно запустить отдельно командой `python -m pytest -q tests/test_max_*.py`. По умолчанию тесты используют временную SQLite.
 
 Запуск:
 
