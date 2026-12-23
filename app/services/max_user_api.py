@@ -183,17 +183,31 @@ class MaxUserApi:
         return result
 
     @staticmethod
-    async def get_history(client: Any, chat_id: int, limit: int, after_message_id: int | None = None) -> list[dict[str, Any]]:
+    async def get_history(
+        client: Any, chat_id: int, limit: int, after_message_id: int | None = None,
+        *, from_time: int | None = None,
+    ) -> list[dict[str, Any]]:
         try:
             messages = await client.fetch_history(
                 chat_id=chat_id,
                 backward=limit,
+                **({"from_time": from_time} if from_time is not None else {}),
                 get_messages=True,
                 interactive=False,
             )
         except Exception as error:
-            raise translate_max_error(error, "loading MAX message history") from error
-        normalized = [MaxUserApi.message_from_object(message, chat_id) for message in messages or []]
+            code = str(getattr(error, "error", "")).lower().replace("_", ".")
+            if (getattr(error, "status_code", None) == 429 or code in {"429", "limit.exceeded"}
+                    or any(key in code for key in ("rate.limit", "ratelimit", "too.many", "flood"))):
+                raise MaxUserApiError("MAX history rate limited; retry the same page later", code="rate_limit") from None
+            if error.__class__.__name__ == "ApiError":
+                raise MaxUserApiError("MAX rejected the history request", code="history_error") from None
+            raise translate_max_error(error, "loading MAX message history") from None
+        if not isinstance(messages, (list, tuple)):
+            raise MaxUserApiError("Invalid MAX history response", code="invalid_response")
+        normalized = [MaxUserApi.message_from_object(message, chat_id) for message in messages]
+        if any(message["chat_id"] != chat_id for message in normalized):
+            raise MaxUserApiError("Unexpected MAX history chat", code="invalid_response")
         if after_message_id is not None:
             normalized = [message for message in normalized if isinstance(message.get("id"), int) and message["id"] > after_message_id]
         return normalized
@@ -377,8 +391,11 @@ class MaxUserApi:
     @staticmethod
     def message_from_object(message: Any, fallback_chat_id: int | None = None) -> dict[str, Any]:
         raw = MaxUserApi.as_dict(message)
-        message_id = MaxUserApi.numeric(raw.get("id")) or MaxUserApi.numeric(raw.get("message_id"))
-        chat_id = MaxUserApi.numeric(raw.get("chat_id")) or fallback_chat_id
+        message_id = MaxUserApi.numeric(raw.get("id"))
+        if message_id is None:
+            message_id = MaxUserApi.numeric(raw.get("message_id"))
+        raw_chat = raw.get("chat_id", raw.get("chatId"))
+        chat_id = MaxUserApi.numeric(raw_chat) if raw_chat is not None else fallback_chat_id
         sender = raw.get("sender")
         sender_raw = MaxUserApi.as_dict(sender) if sender is not None else {}
         sender_id = MaxUserApi.numeric(sender) or MaxUserApi.numeric(sender_raw.get("id")) or MaxUserApi.numeric(raw.get("sender_id"))
@@ -391,8 +408,9 @@ class MaxUserApi:
             "chat_id": chat_id,
             "text": MaxUserApi._json_safe(text, key="text"),
             "sender_id": sender_id,
+            "type": MaxUserApi._string_value(raw.get("type")),
             "time": MaxUserApi._json_safe(
-                raw.get("time") or raw.get("timestamp") or raw.get("created_at"),
+                raw.get("time") if raw.get("time") is not None else raw.get("timestamp") or raw.get("created_at"),
                 key="time",
             ),
             "out": bool(raw.get("out") or raw.get("is_out") or raw.get("from_me")),

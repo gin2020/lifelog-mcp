@@ -11,6 +11,7 @@ from app.config.settings import Settings, get_settings
 from app.db.database import SessionLocal
 from app.db.models.max_user import MaxAccount, MaxAllowedChat, MaxChatMonitor, MaxSendRequest
 from app.db.repositories.max_user_repository import active_monitors, is_expired, record_session_result
+from app.services.max_history import HistoryCursor, HistoryPage, public_json
 from app.services.max_session_crypto import MaxSessionCrypto
 from app.services.max_user_api import MaxChat, MaxClientHandle, MaxUserApi, MaxUserApiError
 
@@ -123,9 +124,34 @@ class MaxUserService:
             db.commit()
             return True
 
-    async def get_messages(self, user_id: int, allowed_chat_id: int, limit: int = 20, after_message_id: int | None = None, account_id: int | None = None) -> list[dict[str, object]]:
+    async def get_messages(
+        self, user_id: int, allowed_chat_id: int, limit: int = 20,
+        after_message_id: int | None = None, account_id: int | None = None, *,
+        paginated: bool = False, cursor: str | None = None,
+        since_ms: int | None = None, until_ms: int | None = None,
+    ) -> list[dict[str, object]] | HistoryPage:
         limit = min(max(limit, 1), self._settings.max_max_messages_per_request)
         allowed, account = self._allowed_chat(user_id, allowed_chat_id, account_id)
+        if paginated or cursor is not None or since_ms is not None or until_ms is not None:
+            if after_message_id is not None:
+                raise MaxUserServiceError("after_message_id cannot be used with reverse pagination")
+            try:
+                state = HistoryCursor.open(
+                    self._crypto, (user_id, account.id, allowed.id, allowed.max_chat_id),
+                    cursor, since_ms, until_ms,
+                )
+            except ValueError as error:
+                raise MaxUserServiceError(str(error)) from None
+            async with self._client(user_id, account.id) as (_, handle):
+                async def fetch(anchor: int, size: int):
+                    return await self._api.get_history(
+                        handle.client, allowed.max_chat_id, size, from_time=anchor,
+                    )
+
+                page = await state.read(fetch, min(limit, 100), self._crypto)
+            page["messages"] = [self._message_result(row, allowed, account) for row in page["messages"]]
+            return page
+
         async with self._client(user_id, account.id) as (_, handle):
             messages = await self._api.get_history(handle.client, allowed.max_chat_id, limit)
         if after_message_id is not None:
@@ -304,7 +330,7 @@ class MaxUserService:
 
     @staticmethod
     def _message_result(message: dict[str, object], chat: MaxAllowedChat, account: MaxAccount) -> dict[str, object]:
-        return {**message, "account_id": account.id, "account_label": account.label, "allowed_chat_id": chat.id}
+        return public_json({**message, "account_id": account.id, "account_label": account.label, "allowed_chat_id": chat.id})
 
     @staticmethod
     def _is_outgoing(message: dict[str, object], max_user_id: int | None) -> bool:

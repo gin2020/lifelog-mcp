@@ -6,6 +6,7 @@ from app.core.dependencies import get_request_user_id
 from app.core.mcp import mcp
 from app.db.database import SessionLocal
 from app.tools.auth_qr import AuthResult, auth_result
+from app.services.max_history import HistoryPage
 from app.services.max_user_auth import MaxUserAuthError, MaxUserAuthService
 from app.services.max_user_service import MaxUserService, MaxUserServiceError
 
@@ -122,10 +123,29 @@ def max_cancel_send(request_id: str, account_id: int | None = None) -> dict[str,
 
 
 @mcp.tool()
-async def max_get_messages(allowed_chat_id: int, limit: int = 20, after_message_id: int | None = None, account_id: int | None = None) -> list[dict[str, object]]:
-    """Read history for one allowed_chat_id. If supplied, account_id must match the chat."""
+async def max_get_messages(
+    allowed_chat_id: int, limit: int = 20, after_message_id: int | str | None = None,
+    account_id: int | None = None, paginated: bool = False, cursor: str | None = None,
+    since_ms: int | None = None, until_ms: int | None = None,
+) -> list[dict[str, object]] | HistoryPage:
+    """Read an allowed MAX chat without advancing monitoring. account_id must match if given.
+    For full history use paginated=true, limit=100. Pass next_cursor as cursor for older
+    pages until has_more=false. Pages include messages newest first, count, oldest_ms,
+    newest_ms, next_cursor and has_more. Optional Unix ms range [since_ms, until_ms) and
+    cursor enable paging automatically. Keep large ID strings exact. Calls and attachments
+    are in raw.attaches. Legacy mode returns a list. after_message_id only filters recent
+    rows and cannot be combined with paging. Only messages available from MAX are returned.
+    """
+    if isinstance(after_message_id, str):
+        try:
+            after_message_id = int(after_message_id)
+        except ValueError:
+            raise RuntimeError("after_message_id must be an integer ID") from None
     try:
-        return await MaxUserService().get_messages(_user_id(), allowed_chat_id, limit, after_message_id, account_id)
+        return await MaxUserService().get_messages(
+            _user_id(), allowed_chat_id, limit, after_message_id, account_id,
+            paginated=paginated, cursor=cursor, since_ms=since_ms, until_ms=until_ms,
+        )
     except MaxUserServiceError as error:
         raise RuntimeError(str(error)) from error
 

@@ -301,3 +301,62 @@ def test_failed_websocket_does_not_restart_the_other_client(pair):
             await asyncio.wait_for(task, timeout=2)
 
     asyncio.run(scenario())
+
+
+def test_mcp_reverse_pages_are_scoped_and_do_not_advance_monitors(pair, monkeypatch):
+    home, work, service = pair.home, pair.work, pair.service
+    big = 2**60 + 1
+    calls = []
+
+    async def history(client, chat_id, limit, *, from_time=None):
+        calls.append(client.me["id"])
+        assert chat_id == 77
+        return [
+            {"time": i, "id": big + i, "sender_id": client.me["id"]}
+            for i in range(120, 0, -1) if from_time is None or i <= from_time
+        ][:limit]
+
+    monkeypatch.setattr(pair.api, "get_history", history)
+    monkeypatch.setattr(max_user, "_user_id", lambda: 1)
+    monkeypatch.setattr(max_user, "MaxUserService", lambda: service)
+
+    def invoke(**kwargs):
+        _, data = asyncio.run(max_user.mcp.call_tool("max_get_messages", kwargs))
+        return data["result"]
+
+    mid = service.start_monitoring(1, home.chat, anchor_message_id=7)["monitor_id"]
+    with SessionLocal() as db:
+        monitor = db.get(MaxChatMonitor, mid)
+        monitor.last_read_message_id, monitor.last_notified_message_id = 9, 8
+        db.commit()
+
+    first = invoke(allowed_chat_id=home.chat, account_id=home.id, limit=1000, paginated=True)
+    assert first["count"] == 100 and first["has_more"]
+    assert first["messages"][0]["id"] == str(big + 120)
+    token = first["next_cursor"]
+    previous = invoke(allowed_chat_id=home.chat, cursor=token)
+    assert previous["count"] == 20 and not previous["has_more"]
+    assert previous["messages"][-1]["id"] == str(big + 1)
+    assert all(row["sender_id"] == 11 for row in first["messages"] + previous["messages"])
+    assert invoke(allowed_chat_id=work.chat, paginated=True)["messages"][0]["sender_id"] == 22
+    legacy = invoke(allowed_chat_id=home.chat, after_message_id=str(big + 119))
+    assert len(legacy) == 1 and legacy[0]["id"] == str(big + 120)
+    before = len(calls)
+    for uid, chat, account in [
+        (1, work.chat, work.id), (1, home.chat, work.id),
+        (pair.other, home.chat, home.id), (1, 99999, home.id),
+    ]:
+        with pytest.raises(MaxUserServiceError):
+            asyncio.run(service.get_messages(uid, chat, account_id=account, cursor=token))
+    with pytest.raises(MaxUserServiceError):
+        asyncio.run(service.get_messages(1, home.chat, cursor=token, after_message_id=1))
+    with SessionLocal() as db:
+        monitor, = db.scalars(select(MaxChatMonitor)).all()
+        assert monitor.id == mid and monitor.is_active
+        assert (monitor.anchor_message_id, monitor.last_read_message_id, monitor.last_notified_message_id) == (7, 9, 8)
+        assert not db.scalar(select(NotificationOutbox))
+        assert not db.scalar(select(MaxSendRequest))
+    assert service.remove_allowed_chat(1, home.chat)
+    with pytest.raises(MaxUserServiceError):
+        asyncio.run(service.get_messages(1, home.chat, cursor=token))
+    assert not pair.api.sent and len(calls) == before
