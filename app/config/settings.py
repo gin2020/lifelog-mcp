@@ -47,6 +47,8 @@ class Settings(BaseSettings):
     max_max_messages_per_request: int = 100
     max_session_encryption_key: SecretStr | None = None
     max_session_work_dir: str = ".max-sessions"
+    mail_encryption_key: SecretStr | None = None
+    mail_poll_interval_seconds: int = 60
     jwt_signing_key: SecretStr | None = None
     jwt_access_token_ttl_seconds: int = 3600
     oauth_refresh_token_ttl_seconds: int = 2_592_000

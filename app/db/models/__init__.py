@@ -6,6 +6,7 @@
 
 """ORM-модели приложения."""
 
+from app.db.models.mail import MailAccount, MailContact
 from app.db.models.finance_event import FinanceEvent
 from app.db.models.finance_item import FinanceItem
 from app.db.models.memory import Memory
@@ -34,6 +35,8 @@ from app.db.models.max_user import (
 )
 
 __all__ = [
+    "MailAccount",
+    "MailContact",
     "Memory",
     "MemoryEmbedding",
     "FinanceEvent",

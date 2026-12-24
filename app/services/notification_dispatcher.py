@@ -104,6 +104,11 @@ class NotificationDispatcher:
     @staticmethod
     def _message_text(event: NotificationOutbox) -> str:
         """Build a readable notification while keeping Telegram message bodies private."""
+        if event.event_type == "mail.new_messages":
+            p = event.payload
+            return (f"📬 {p['account_label']} · писем от {p['sender']}: {p['message_count']}. "
+                    f"INBOX #{p['last_uid']} (аккаунт {p['account_id']}).")
+
         if event.event_type in {"telegram.new_messages", "max.new_messages"}:
             default_name = "Контакт MAX" if event.event_type == "max.new_messages" else "Контакт Telegram"
             display_name = str(event.payload.get("display_name") or "").strip() or default_name
