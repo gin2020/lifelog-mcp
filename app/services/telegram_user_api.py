@@ -270,9 +270,17 @@ class TelegramUserApi:
         return message_id
 
     @staticmethod
-    async def get_messages(client: Any, peer: int, limit: int, min_id: int | None = None) -> list[dict[str, Any]]:
+    async def get_messages(
+        client: Any, peer: int, limit: int, min_id: int | None = None, *,
+        offset_id: int = 0, offset_date: int | None = None,
+    ) -> list[dict[str, Any]]:
+        offsets = {}
+        if offset_id:
+            offsets["offset_id"] = offset_id
+        if offset_date is not None:
+            offsets["offset_date"] = offset_date
         try:
-            messages = await client.get_messages(peer, limit=limit, min_id=min_id or 0)
+            messages = await client.get_messages(peer, limit=limit, min_id=min_id or 0, **offsets)
         except Exception as error:
             raise TelegramUserApiError("Telegram messages could not be loaded") from error
         result = []

@@ -13,6 +13,7 @@ from app.db.models.telegram_user import (
     TelegramDialogueMonitor,
     TelegramSendRequest,
 )
+from app.services.telegram_history import TelegramHistoryCursor, TelegramHistoryPage
 from app.services.telegram_session_crypto import TelegramSessionCrypto
 from app.services.telegram_user_api import TelegramPeer, TelegramUserApi, TelegramUserApiError
 
@@ -213,17 +214,42 @@ class TelegramUserService:
             db.commit()
             return {"request_id": str(request_id), "status": "cancelled", "account_id": getattr(account, "id", None), "account_label": self._label(account)}
 
-    async def get_messages(self, user_id: int, allowed_peer_id: int, limit: int, after_message_id: int | None = None, account_id: int | None = None) -> list[dict[str, object]]:
+    async def get_messages(
+        self, user_id: int, allowed_peer_id: int, limit: int, after_message_id: int | None = None,
+        account_id: int | None = None, *, paginated: bool = False, cursor: str | None = None,
+        since_ms: int | None = None, until_ms: int | None = None,
+    ) -> list[dict[str, object]] | TelegramHistoryPage:
         limit = min(max(limit, 1), self._settings.telegram_max_messages_per_request)
         with SessionLocal() as db:
             peer = self._allowed_peer(db, user_id, allowed_peer_id, account_id)
             peer_id = peer.telegram_peer_id
-            stored_account = db.get(TelegramAccount, peer.account_id)
-        async for client in self._client(user_id, stored_account.id if stored_account is not None else account_id):
+            account = db.get(TelegramAccount, peer.account_id) if peer.account_id is not None else None
+            if peer.account_id is not None and account is None:
+                raise TelegramUserServiceError("Telegram account was not found")
+        if account is None:
+            account = self._account(user_id, account_id)
+        state = None
+        if paginated or cursor is not None or since_ms is not None or until_ms is not None:
+            if after_message_id is not None:
+                raise TelegramUserServiceError("Cannot combine after_message_id with Telegram history paging")
+            limit = min(limit, 100)
             try:
-                messages = await self._api.get_messages(client, peer_id, limit, after_message_id)
-                return [{"account_id": stored_account.id if stored_account is not None else account_id, "account_label": self._label(stored_account), "allowed_peer_id": allowed_peer_id, **message} for message in messages]
-            except TelegramUserApiError as error:
+                state = TelegramHistoryCursor.open(
+                    self._crypto, (user_id, account.id, allowed_peer_id, peer_id), cursor, since_ms, until_ms,
+                )
+            except ValueError as error:
+                raise TelegramUserServiceError(str(error)) from error
+        metadata = {"account_id": account.id, "account_label": self._label(account), "allowed_peer_id": allowed_peer_id}
+        async for client in self._client(user_id, account.id):
+            try:
+                if state is None:
+                    rows = await self._api.get_messages(client, peer_id, limit, after_message_id)
+                    return [{**metadata, **row} for row in rows]
+                rows = await self._api.get_messages(client, peer_id, limit + 1, **state.offsets())
+                page = state.page(rows, limit, self._crypto)
+                page["messages"] = [{**metadata, **row} for row in page["messages"]]
+                return page
+            except (TelegramUserApiError, ValueError) as error:
                 raise TelegramUserServiceError(str(error)) from error
 
     async def get_new_messages(self, user_id: int, limit: int, account_id: int | None = None) -> list[dict[str, object]]:

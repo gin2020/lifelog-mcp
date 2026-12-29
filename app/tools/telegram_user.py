@@ -8,6 +8,7 @@ from app.core.dependencies import get_request_user_id
 from app.core.mcp import mcp
 from app.db.database import SessionLocal
 from app.tools.auth_qr import AuthResult, auth_result
+from app.services.telegram_history import TelegramHistoryPage
 from app.services.telegram_user_auth import TelegramUserAuthError, TelegramUserAuthService
 from app.services.telegram_user_service import TelegramUserService, TelegramUserServiceError
 
@@ -147,8 +148,21 @@ def telegram_cancel_send(request_id: str) -> dict[str, object]:
 
 
 @mcp.tool()
-async def telegram_get_messages(allowed_peer_id: int, limit: int = 20, after_message_id: int | None = None, account_id: int | None = None) -> list[dict[str, object]]:
-    return await TelegramUserService().get_messages(_user_id(), allowed_peer_id, limit, after_message_id, account_id)
+async def telegram_get_messages(
+    allowed_peer_id: int, limit: int = 20, after_message_id: int | None = None,
+    account_id: int | None = None, paginated: bool = False, cursor: str | None = None,
+    since_ms: int | None = None, until_ms: int | None = None,
+) -> list[dict[str, object]] | TelegramHistoryPage:
+    """Read an allowed Telegram dialogue without moving the monitoring watermark.
+    For more than 100 messages use paginated=true, limit=100. Follow next_cursor
+    as cursor on the same account and peer until has_more=false or the target count.
+    Pages are newest first. Optional Unix ms range [since_ms, until_ms) or cursor
+    enables paging. Legacy calls return a list. Do not mix paging with after_message_id.
+    """
+    return await TelegramUserService().get_messages(
+        _user_id(), allowed_peer_id, limit, after_message_id, account_id,
+        paginated=paginated, cursor=cursor, since_ms=since_ms, until_ms=until_ms,
+    )
 
 
 @mcp.tool()

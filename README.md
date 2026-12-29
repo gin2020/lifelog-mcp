@@ -455,6 +455,29 @@ telegram_get_messages / telegram_start_monitoring / telegram_send_message
 
 `telegram_get_messages` is an explicit history read for one allowlisted peer.
 
+For more than 100 messages, use the same paging contract as MAX. Pick an enabled
+entry from `telegram_list_allowed_contacts`. Example for the latest 250 messages
+(replace the IDs with those from the same entry):
+
+```text
+telegram_get_messages(allowed_peer_id=17, account_id=2, paginated=true, limit=100)
+telegram_get_messages(allowed_peer_id=17, account_id=2, cursor="<first next_cursor>", limit=100)
+telegram_get_messages(allowed_peer_id=17, account_id=2, cursor="<second next_cursor>", limit=50)
+```
+
+Read the structured `result` object. Append `messages` in order (newest first).
+Use the latest `next_cursor` while `has_more` is true and the target count has
+not been reached. Use `count` for the actual number returned. The page size is
+capped at 100 and by `TELEGRAM_MAX_MESSAGES_PER_REQUEST`. Reduce it for long
+messages. `oldest_ms` and `newest_ms` are null on empty pages.
+
+Optional `since_ms` (inclusive) and `until_ms` (exclusive) are Unix milliseconds.
+A date bound or cursor enables paging automatically. Cursors retain the range
+and belong to one user, account and allowed peer. Do not mix paging with
+`after_message_id`. Without paging parameters the original list format remains.
+History reads do not advance monitoring. Only history visible to the account
+is available. Refresh the MCP tool list after deployment.
+
 `telegram_get_new_messages` returns only new inbound messages from peers with active monitors and advances a per-dialogue watermark. It is a bounded polling operation, not an unrestricted scan of the Telegram account and not a push channel by itself.
 
 Monitoring is controlled with:
