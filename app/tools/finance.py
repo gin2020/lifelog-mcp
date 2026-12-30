@@ -66,6 +66,12 @@ Category must be one of these values only:
 - part_time
 - gift
 - other
+- taxi_income (driver earnings from taxi orders, operation_type=income)
+- taxi_commission (actual taxi aggregator balance top-up, expense)
+- taxi_tax (actual NPD tax payment for taxi work, expense)
+- taxi_fuel (fuel specifically for taxi work, expense)
+
+Record only reported amounts. Never infer commission or tax from earnings.
 
 Choose the category based on the item's meaning.
 
@@ -135,11 +141,11 @@ Examples:
 
 - painkillers -> medicine
 
-- taxi -> transport
+- taxi ride as a passenger -> transport
 
 - bus ticket -> transport
 
-- gasoline -> transport
+- gasoline for personal use or unspecified purpose -> transport
 
 - parking -> transport
 
@@ -325,7 +331,12 @@ def update_finance_item(
     item_id: int,
     changes: FinanceItemUpdate,
 ) -> dict[str, int | str]:
-    """Update one FinanceItem and recalculate the parent event total."""
+    """Update one FinanceItem and recalculate the parent event total.
+
+    Set category to taxi_income for driver earnings, taxi_commission for an
+    aggregator balance top-up, taxi_tax for NPD paid or taxi_fuel for taxi work.
+    Changing category preserves the event operation type.
+    """
     with SessionLocal() as session:
         result = FinanceService(session).update_item(
             get_request_user_id(session), event_id, item_id, changes

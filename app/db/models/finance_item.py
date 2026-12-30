@@ -18,7 +18,12 @@ from app.db.types import PrimaryKeyInteger
 
 
 class FinanceCategory(str, Enum):
-    """Категория товара услуги и дохода."""
+    """Категория товара, услуги или дохода.
+
+    taxi_income — доход водителя от заказов такси, taxi_commission — пополнение
+    баланса агрегатора, taxi_tax — фактически уплаченный НПД, taxi_fuel —
+    топливо для работы в такси. Поездки пассажира относятся к transport.
+    """
 
     DAIRY = "dairy"
     MEAT = "meat"
@@ -37,6 +42,10 @@ class FinanceCategory(str, Enum):
     PART_TIME = "part_time"
     GIFT = "gift"
     OTHER = "other"
+    TAXI_INCOME = "taxi_income"
+    TAXI_COMMISSION = "taxi_commission"
+    TAXI_TAX = "taxi_tax"
+    TAXI_FUEL = "taxi_fuel"
 
 
 class FinanceItem(Base):

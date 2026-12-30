@@ -122,7 +122,7 @@ class FinanceRepository:
         """Возвращает базовую статистику по позициям операций."""
         statement = select(
             func.count(FinanceItem.id).label("transaction_count"),
-            func.sum(FinanceItem.total_price).label("total"),
+            func.coalesce(func.sum(FinanceItem.total_price), 0).label("total"),
             func.avg(FinanceItem.total_price).label("average_amount"),
             func.min(FinanceItem.total_price).label("min_amount"),
             func.max(FinanceItem.total_price).label("max_amount"),

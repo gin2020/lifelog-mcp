@@ -39,6 +39,10 @@ def query_finance(
 ) -> FinanceQueryResult:
     """Query financial data using a structured mode and flat filters.
 
+    For taxi order earnings use category=taxi_income and operation_type=income.
+    Use the default expense filter for taxi_commission (aggregator top-ups),
+    taxi_tax (NPD paid) and taxi_fuel (fuel for taxi work).
+
     ChatGPT must select the mode and provide filters from the user's natural
     language. This tool only queries PostgreSQL; it does not infer intent,
     classify products, or call an LLM.
