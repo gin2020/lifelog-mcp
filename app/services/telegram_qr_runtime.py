@@ -135,47 +135,57 @@ class TelegramQrRuntimeManager:
     ) -> None:
         key = (user_id, flow_id)
         runtime = self._runtimes.get(key)
+        stage = "wait"
         try:
-            while datetime.now(timezone.utc) < deadline:
-                remaining = max(0.0, (deadline - datetime.now(timezone.utc)).total_seconds())
-                qr_remaining = max(0.0, (runtime.qr_expires_at - datetime.now(timezone.utc)).total_seconds()) if runtime else 0.0
-                if qr_remaining <= 0:
-                    await prepared.qr_login.recreate()
-                    self._update_runtime_qr(runtime, prepared.qr_login)
-                    service._update_qr_metadata(flow_id, prepared.qr_login.expires)
-                    continue
-                try:
-                    await asyncio.wait_for(prepared.qr_login.wait(), timeout=min(remaining, qr_remaining))
-                    await service._finish(user_id, flow_id, prepared.client)
-                    logger.info("Telegram QR runtime completed: user_id=%s flow_id=%s", user_id, flow_id)
+            while (now := datetime.now(timezone.utc)) < deadline:
+                if runtime is None:
                     return
+                try:
+                    if runtime.qr_expires_at <= now:
+                        stage = "recreate"
+                        await prepared.qr_login.recreate()
+                        self._update_runtime_qr(runtime, prepared.qr_login)
+                        service._update_qr_metadata(flow_id, prepared.qr_login.expires)
+                        logger.info("Telegram QR runtime recreated: user_id=%s flow_id=%s", user_id, flow_id)
+                        continue
+                    stage = "wait"
+                    await asyncio.wait_for(
+                        prepared.qr_login.wait(),
+                        timeout=(min(deadline, runtime.qr_expires_at) - now).total_seconds(),
+                    )
                 except asyncio.TimeoutError:
-                    if datetime.now(timezone.utc) >= deadline:
-                        break
-                    await prepared.qr_login.recreate()
-                    self._update_runtime_qr(runtime, prepared.qr_login)
-                    service._update_qr_metadata(flow_id, prepared.qr_login.expires)
-                    logger.info("Telegram QR runtime recreated: user_id=%s flow_id=%s", user_id, flow_id)
+                    if stage != "wait":
+                        raise
+                    runtime.qr_expires_at = datetime.now(timezone.utc)
+                    continue
                 except SessionPasswordNeededError:
-                    service._update_flow(flow_id, "password_required", service._crypto.encrypt(prepared.client.session.save()))
+                    # Telegram may have migrated the client to a different DC during wait().
+                    stage = "persist_2fa"
+                    session = service._crypto.encrypt(prepared.client.session.save())
+                    service._update_flow(flow_id, "password_required", session)
                     logger.info("Telegram QR runtime requires 2FA: user_id=%s flow_id=%s", user_id, flow_id)
                     return
+                stage = "finish"
+                await service._finish(user_id, flow_id, prepared.client)
+                logger.info("Telegram QR runtime completed: user_id=%s flow_id=%s", user_id, flow_id)
+                return
+            service._expire_flow(flow_id)
         except asyncio.CancelledError:
             raise
         except Exception as error:
             code = getattr(error, "code", None)
-            if code not in ("already_linked", "identity_changed", "label_in_use"):
+            if code not in ("already_linked", "identity_changed", "label_in_use", "expired"):
                 code = "expired" if translate_telegram_error(error, "waiting for QR authorization").code == "qr_expired" else "auth_error"
             service._expire_flow(flow_id, code)
-            logger.info("Telegram QR runtime failed: flow_id=%s error_code=%s rpc_error_class=%s", flow_id, code, type(error).__name__)
+            logger.info(
+                "Telegram QR runtime failed: flow_id=%s stage=%s error_code=%s rpc_error_class=%s",
+                flow_id, stage, code, type(error).__name__,
+            )
             return
         finally:
-            if key in self._runtimes:
-                self._runtimes.pop(key, None)
+            self._runtimes.pop(key, None)
             if prepared.client.is_connected():
                 await prepared.client.disconnect()
-
-        service._expire_flow(flow_id)
 
     @staticmethod
     def _update_runtime_qr(runtime: QrRuntime | None, qr_login: Any) -> None:

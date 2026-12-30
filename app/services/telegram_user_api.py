@@ -33,6 +33,8 @@ def translate_telegram_error(error: Exception, operation: str) -> TelegramUserAp
         "PasswordHashInvalidError": ("password_invalid", "The Telegram two-factor password is invalid."),
         "FloodWaitError": ("flood_wait", f"Telegram temporarily rate-limited this operation. Retry after {retry_after or 0} seconds."),
         "AuthKeyUnregisteredError": ("session_invalid", "The Telegram session is no longer valid. Start a new connection flow."),
+        "SessionExpiredError": ("session_invalid", "The Telegram session expired. Start a new connection flow."),
+        "SessionRevokedError": ("session_invalid", "The Telegram session was revoked. Start a new connection flow."),
         "AuthRestartError": ("auth_restart", "Telegram restarted authorization. Start a new connection flow."),
         "AuthTokenExpiredError": ("qr_expired", "The QR login expired. Start a new QR connection flow."),
         "AuthTokenAlreadyAcceptedError": ("qr_already_used", "The QR login was already accepted. Start a new QR connection flow."),

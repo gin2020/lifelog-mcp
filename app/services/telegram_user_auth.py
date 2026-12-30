@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 _QR_FAILURES = {"already_linked", "identity_changed", "label_in_use", "auth_error"}
 _ACTIVE = ("qr_code_required", "code_required", "password_required")
+_MAX_ATTEMPTS = 5
 
 
 class TelegramUserAuthError(RuntimeError):
@@ -188,6 +189,8 @@ class TelegramUserAuthService:
 
     async def submit_code(self, user_id: int, flow_id: UUID, code: str) -> dict[str, str]:
         flow = self._load_flow(user_id, flow_id)
+        if flow.status != "code_required":
+            raise TelegramUserAuthError("This authorization flow does not require a login code")
         client = self._api.client(self._crypto.decrypt(flow.session_ciphertext or ""))
         phone_code_hash = self._crypto.decrypt(flow.phone_code_hash_ciphertext or "")
         try:
@@ -216,24 +219,35 @@ class TelegramUserAuthService:
         finally:
             await client.disconnect()
 
-    async def submit_2fa(self, user_id: int, flow_id: UUID, password: str) -> dict[str, str]:
+    def password_flow(self, user_id: int, flow_id: UUID) -> TelegramAuthFlow:
+        """Check ownership and deadline before prompting and again before signing in."""
         flow = self._load_flow(user_id, flow_id)
         if flow.status != "password_required":
             raise TelegramUserAuthError("This authorization flow does not require a password")
+        return flow
+
+    async def submit_2fa(self, user_id: int, flow_id: UUID, password: str) -> dict[str, object]:
+        flow = self.password_flow(user_id, flow_id)
+        if not password:
+            raise TelegramUserAuthError("A non-empty password is required", code="password_invalid")
         client = self._api.client(self._crypto.decrypt(flow.session_ciphertext or ""))
         try:
             await client.connect()
             await client.sign_in(password=password)
             return await self._finish(user_id, flow_id, client)
-        except TelegramUserAuthError:
+        except TelegramUserAuthError as error:
+            if error.code in _QR_FAILURES:
+                self._expire_flow(flow_id, error.code)
             raise
-        except TelegramUserApiError as error:
-            self._increment_attempt(flow_id)
-            raise TelegramUserAuthError(str(error), code=error.code, retry_after=error.retry_after) from error
         except Exception as error:
-            self._increment_attempt(flow_id)
-            translated = translate_telegram_error(error, "checking the two-factor password")
-            raise TelegramUserAuthError(str(translated), code=translated.code, retry_after=translated.retry_after) from error
+            translated = error if isinstance(error, TelegramUserApiError) else translate_telegram_error(
+                error, "checking the two-factor password",
+            )
+            if translated.code in {"session_invalid", "auth_restart", "qr_expired", "phone_code_expired", "qr_invalid"}:
+                self._expire_flow(flow_id)
+            elif translated.code == "password_invalid":
+                self._increment_attempt(flow_id)
+            raise TelegramUserAuthError(str(translated), code=translated.code, retry_after=translated.retry_after) from None
         finally:
             await client.disconnect()
 
@@ -254,31 +268,45 @@ class TelegramUserAuthService:
             flow = db.scalar(select(TelegramAuthFlow).where(
                 TelegramAuthFlow.id == flow_id, TelegramAuthFlow.user_id == user_id,
             ).with_for_update())
-            if flow is None or (not allow_completed and flow.status not in _ACTIVE):
+            if flow is None:
                 raise TelegramUserAuthError("Telegram authorization flow is invalid or expired")
-            if flow.status in _ACTIVE and as_utc(flow.expires_at) <= datetime.now(timezone.utc):
-                if not allow_completed:
-                    raise TelegramUserAuthError("Telegram authorization flow is invalid or expired")
+            if flow.status in _ACTIVE and (
+                as_utc(flow.expires_at) <= datetime.now(timezone.utc) or flow.attempts >= _MAX_ATTEMPTS
+            ):
                 self._clear_flow(flow, "expired")
                 db.commit()
-            if flow.attempts >= 5:
-                raise TelegramUserAuthError("Too many Telegram authorization attempts")
+            if not allow_completed and flow.status not in _ACTIVE:
+                raise TelegramUserAuthError(
+                    "Telegram authorization flow is invalid or expired",
+                    code="expired" if flow.status == "expired" else "telegram_auth_error",
+                )
             db.expunge(flow)
             return flow
 
     def _update_flow(self, flow_id: UUID, status: str, session_ciphertext: str) -> None:
         with SessionLocal() as db:
             flow = db.get(TelegramAuthFlow, flow_id, with_for_update=True)
-            if flow is not None and flow.status in _ACTIVE:
-                flow.status = status
-                flow.session_ciphertext = session_ciphertext
+            if flow is None or flow.status not in ("qr_code_required", "code_required"):
+                raise TelegramUserAuthError("Telegram authorization flow is no longer pending")
+            if as_utc(flow.expires_at) <= datetime.now(timezone.utc):
+                self._clear_flow(flow, "expired")
                 db.commit()
+                raise TelegramUserAuthError("Telegram authorization flow expired", code="expired")
+            flow.status = status
+            flow.session_ciphertext = session_ciphertext
+            flow.qr_expires_at = None
+            flow.phone_code_hash_ciphertext = None
+            db.commit()
 
     def _increment_attempt(self, flow_id: UUID) -> None:
         with SessionLocal() as db:
-            flow = db.get(TelegramAuthFlow, flow_id)
-            if flow is not None:
+            flow = db.get(TelegramAuthFlow, flow_id, with_for_update=True)
+            if flow is not None and flow.status in _ACTIVE:
                 flow.attempts += 1
+                if flow.attempts >= _MAX_ATTEMPTS:
+                    self._clear_flow(flow, "expired")
+                    db.commit()
+                    raise TelegramUserAuthError("Too many Telegram authorization attempts. Start again.", code="expired")
                 db.commit()
 
     @staticmethod
@@ -310,8 +338,12 @@ class TelegramUserAuthService:
                 TelegramAuthFlow.id == flow_id, TelegramAuthFlow.user_id == user_id,
                 TelegramAuthFlow.status.in_(_ACTIVE),
             ).with_for_update())
-            if flow is None or as_utc(flow.expires_at) <= now:
+            if flow is None:
                 raise TelegramUserAuthError("Telegram authorization flow is invalid or expired")
+            if as_utc(flow.expires_at) <= datetime.now(timezone.utc):
+                self._clear_flow(flow, "expired")
+                db.commit()
+                raise TelegramUserAuthError("Telegram authorization flow expired", code="expired")
             target_id = flow.account_id
             if flow.phone and target_id is None and not flow.account_label:
                 # Legacy phone login can refresh the sole account only after an identity match.

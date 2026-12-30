@@ -48,7 +48,7 @@ class TelegramAuthFlow(Base):
     session_ciphertext: Mapped[str | None] = mapped_column(Text)
     phone_code_hash_ciphertext: Mapped[str | None] = mapped_column(Text)
     qr_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default=text("'code_required'"), index=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, server_default=text("'code_required'"), index=True)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

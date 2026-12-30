@@ -40,7 +40,9 @@ async def telegram_connect(operation: str, phone: str | None = None, flow_id: st
     Use account_id only to refresh the same account. Poll qr_status with the returned flow_id.
     Both return a private PNG image and expires_in_seconds while the QR is available.
     Display the image directly. Never print qr_url or send it to a QR service.
-    Phone login uses start and submit_code. Use submit_2fa if requested, or cancel to stop.
+    Phone login uses start and submit_code. Use cancel to stop.
+    For password_required, direct the user to scripts.telegram_2fa on the trusted server,
+    then poll qr_status. Never ask for a password in chat. submit_2fa is for trusted clients.
     If the image is hidden, use auth_qr_preview with this flow_id.
     """
     service = TelegramUserAuthService()
